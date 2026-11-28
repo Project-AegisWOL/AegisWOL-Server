@@ -29,6 +29,9 @@ include = ["aegiswol*"]
 aegiswol = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
+# pytest's console script does not put the repo root on sys.path (unlike
+# `python -m pytest`), so make the `tests` package importable explicitly.
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = ["system: exercises a live process, proxy or default timeouts"]
