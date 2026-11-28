@@ -26,6 +26,7 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 | 文档 | 内容 |
 |---|---|
 | [入门指南](docs/getting-started.md) | 安装、配对、反向代理、首次唤醒 |
+| [子目录反向代理](docs/reverse-proxy-subpath.md) | 挂载在 `/aegiswol-server/` 等子目录下 |
 | [部署](docs/deployment.md) | 配置、运维、备份、密钥轮换、容器 |
 | [协议与 API](docs/protocol.md) | 线路格式、接口、错误码、安全限制 |
 | [故障排查](docs/troubleshooting.md) | 按症状诊断与审计事件 |

@@ -36,6 +36,8 @@ install -m 0600 config.example.yaml config.yaml
 
 Install Nginx on the same VPS and deploy [`deploy/nginx/aegiswol.conf`](../deploy/nginx/aegiswol.conf), replacing the hostname and certificate paths. Enable DNS, a trusted certificate and host time synchronization. Validate with `nginx -t`, then reload. Expose only ports 80 and 443; do not expose backend port 8080. Admin calls must use `https://` from the outset: port 80 rejects admin paths, and a token already sent over plaintext HTTP cannot be reclaimed. `server.trusted_proxies` must contain only directly controlled proxies; the example trusts loopback only, which places same-host processes inside that trust boundary.
 
+To serve under a subdirectory such as `https://services.remiki.ren/aegiswol-server/`, use [Reverse Proxy under a Subpath](reverse-proxy-subpath.md) instead: the proxy must strip the mount prefix before forwarding, since the server registers routes at the root.
+
 ## 4. LAN client
 
 Install the client on a device inside the target LAN. See AegisWOL-Client-Rust. The client must be able to reach the server over HTTPS and have permission to send UDP broadcasts on the LAN interface. The client ID and PSK must match the server's configuration.

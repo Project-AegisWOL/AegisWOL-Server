@@ -4,6 +4,7 @@
 |---|---|
 | [Getting Started](getting-started.md) | Local development, production installation, pairing, reverse proxy, first wake |
 | [Deployment](deployment.md) | Configuration, process model, backup, credential rotation, Docker, fail2ban |
+| [Reverse Proxy under a Subpath](reverse-proxy-subpath.md) | Serving from a subdirectory mount such as `/aegiswol-server/` |
 | [Protocol and API](protocol.md) | Endpoints, error codes, task lifecycle, v1 wire format, security limits |
 | [Troubleshooting](troubleshooting.md) | Diagnostics by symptom |
 | [Development](development.md) | Static checks, tests, distribution builds |

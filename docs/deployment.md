@@ -12,7 +12,7 @@ Enable trusted NTP. The server rejects wall-clock rollback and forward jumps exc
 
 Run `aegiswol serve` with exactly one worker and no reload. A second instance using the same data directory fails on the exclusive lock. Stop with `SIGTERM`. `log_level` controls framework logging and never disables audit events.
 
-The reverse proxy must overwrite source and protocol headers on every request, disable API caching and response buffering, and preserve the timeout ladder: `5s retry < 25s long poll < 35s client read timeout < 60s proxy read timeout`. A CDN must not shorten the waiting period or cache API responses. `client_expected_read_timeout` and `proxy_read_timeout` are validated at startup only; they do not rewrite the client or Nginx timeouts. Changing them requires matching changes on both ends.
+The reverse proxy must overwrite source and protocol headers on every request, disable API caching and response buffering, and preserve the timeout ladder: `5s retry < 25s long poll < 35s client read timeout < 60s proxy read timeout`. A CDN must not shorten the waiting period or cache API responses. `client_expected_read_timeout` and `proxy_read_timeout` are validated at startup only; they do not rewrite the client or Nginx timeouts. Changing them requires matching changes on both ends. For a subdirectory mount such as `/aegiswol-server/`, the proxy must also strip the mount prefix; see [Reverse Proxy under a Subpath](reverse-proxy-subpath.md).
 
 ## Health and metrics
 

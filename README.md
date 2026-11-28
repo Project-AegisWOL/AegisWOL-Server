@@ -27,6 +27,7 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 |---|---|
 | [Getting Started](docs/getting-started.md) | Installation, pairing, reverse proxy, first wake |
 | [Deployment](docs/deployment.md) | Configuration, operations, backup, rotation, containers |
+| [Reverse Proxy under a Subpath](docs/reverse-proxy-subpath.md) | Serving from a subdirectory mount such as `/aegiswol-server/` |
 | [Protocol and API](docs/protocol.md) | Wire format, endpoints, error codes, security limits |
 | [Troubleshooting](docs/troubleshooting.md) | Diagnostics by symptom and audit events |
 | [Development](docs/development.md) | Static checks, tests, builds |
