@@ -1,0 +1,7 @@
+include Makefile Dockerfile .dockerignore
+include LICENSE README.md README.zh-CN.md
+include requirements.lock requirements-dev.lock config.example.yaml aegiswol-v1-test-vectors.json
+recursive-include docs *.md
+recursive-include deploy *.conf
+recursive-include scripts *.sh
+recursive-include tests *.py

@@ -1,0 +1,33 @@
+server:
+  bind_host: "127.0.0.1"
+  port: 8080
+  data_dir: "./data"
+  server_secret_file: "./data/server_secret"
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+  allow_insecure_plain_http_debug: false # 仅限本地调试，生产环境严禁开启
+  workers: 1
+  challenge_ttl_seconds: 30
+  retry_interval_seconds: 5
+  poll_hold_seconds: 25
+  client_expected_read_timeout: 35
+  proxy_read_timeout: 60
+  default_task_ttl_seconds: 60
+  max_task_ttl_seconds: 300
+  dispatch_min_remaining_ms: 1000
+  max_tasks_per_response: 16
+  max_polls: 1024
+  terminal_retention_hours: 24
+  idempotency_retention_hours: 24
+  log_level: "INFO"
+
+admin:
+  token_env: "AEGISWOL_ADMIN_TOKEN"
+  token_file: "./data/admin-token"
+
+clients: []
+# 用 aegiswol addclient 添加节点，不要取消注释并使用以下占位符。
+# clients:
+#   - id: "home-router-01"
+#     description: "客厅 OpenWrt 主路由"
+#     enabled: true
+#     psk: "<REPLACE_WITH_BASE64_OF_32_RANDOM_BYTES>"

@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegiswol"
+version = "1.0.0"
+requires-python = ">=3.11"
+description = "Authenticated Wake-on-LAN relay"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "aiosqlite==0.22.1",
+    "cryptography==46.0.7",
+    "fastapi==0.135.3",
+    "pydantic==2.12.5",
+    "PyYAML==6.0.3",
+    "uvicorn==0.42.0",
+]
+
+[project.scripts]
+aegiswol = "aegiswol.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["aegiswol*"]
+
+[tool.setuptools.package-data]
+aegiswol = ["migrations/*.sql"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["system: exercises a live process, proxy or default timeouts"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+warn_unused_ignores = true
