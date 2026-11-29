@@ -50,6 +50,8 @@ docker compose up -d --build --wait
 
 `compose-init.sh` is idempotent. It copies [`deploy/docker/config.example.yaml`](../deploy/docker/config.example.yaml) to `docker-config/config.yaml`, generates a random Admin Token at `docker-config/admin-token`, and fixes ownership to UID `10001` from inside the image, which also works for rootless/UID-remapped Docker. The config mount stays writable only so CLI commands such as `addclient` can append clients.
 
+The image sets `aegiswol` as its `ENTRYPOINT`, so `docker compose run --rm aegiswol <subcommand>` passes the subcommand to the CLI directly. Use `--entrypoint` when an arbitrary filesystem tool is needed, as `compose-init.sh` does for `chown`.
+
 ```sh
 docker compose ps
 docker compose logs -f aegiswol

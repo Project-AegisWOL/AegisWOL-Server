@@ -16,13 +16,22 @@ fi
 if [[ ! -s "$config_dir/admin-token" ]]; then
     # Build first so build logs cannot contaminate the redirected token.
     docker compose build
-    docker compose run --rm aegiswol gen-admin-token > "$config_dir/admin-token"
+    output=$(docker compose run --rm aegiswol gen-admin-token)
+    # Compose may print volume/network status lines; keep only the token.
+    token=$(printf '%s\n' "$output" | grep -Eo '^[0-9a-f]{64}$' | tail -n 1 || true)
+    if [[ -z $token ]]; then
+        echo "failed to generate a valid admin token" >&2
+        exit 1
+    fi
+    printf '%s\n' "$token" > "$config_dir/admin-token"
     chmod 0600 "$config_dir/admin-token"
     echo "generated $config_dir/admin-token"
 fi
 
 # Set ownership from inside the image so rootless / UID-remapped Docker works.
-docker compose run --rm --user root --cap-add CHOWN aegiswol chown -R 10001:10001 /etc/aegiswol
+# The image ENTRYPOINT is `aegiswol`, so filesystem tools need an override.
+docker compose run --rm --user root --cap-add CHOWN --entrypoint chown \
+    aegiswol -R 10001:10001 /etc/aegiswol
 
 echo
 echo "Next steps:"

@@ -4,8 +4,6 @@ English · [简体中文](README.zh-CN.md)
 
 Very secure Wake-on-LAN relay server written in Python. Administrators submit wake tasks over HTTPS; clients inside the target LAN collect them through HTTP long polling and emit the UDP broadcast locally.
 
-FastAPI · single-process Uvicorn · persistent SQLite.
-
 `ACKED` means your WOL request has been successfully sent by a client, but does not guarantee the target device actually woke up. So you need to see the target device's own status (e.g., ping, SSH, or HTTP) to confirm it is actually awake.
 
 ## Requirements
