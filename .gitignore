@@ -9,6 +9,7 @@ __pycache__/
 dist/
 /.aegiswol-*/
 /config.yaml
+/docker-config/
 .*.edit.lock
 /data/
 /.env

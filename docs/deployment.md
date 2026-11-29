@@ -36,11 +36,33 @@ Do not copy a live WAL-mode database file alone. When restoring an old snapshot,
 - **Client PSK:** disable the node in configuration and restart. Replace the PSK on both ends during a maintenance window using `aegiswol keygen`, or provision a new identity. Tasks that have not expired may still be dispatched to the original identity before it is re-enabled.
 - **SERVER_SECRET:** stop the service, replace the secret file securely and restart. Every restart invalidates outstanding challenges.
 
-## Docker (Linux)
+## Docker Compose (recommended on Linux)
 
-The image runs as a non-root user. Linux host networking keeps the backend bound to the host loopback so the host Nginx can reach it; do not publish port 8080 or change the backend to `0.0.0.0`. Complete pairing first, then place `config.yaml` and the token file in a private directory (`docker-config` below).
+[`docker-compose.yml`](../docker-compose.yml) is the recommended production deployment. It uses Linux host networking on purpose: the container joins the host network namespace, the backend stays bound to `127.0.0.1:8080`, port 8080 is never published, and `trusted_proxies` keeps trusting loopback only. The host Nginx still terminates TLS and is required for admin calls. Do not replace this with a bridge port publish without re-deriving the proxy trust boundary: a bridge peer becomes the TCP source address and would need to be trusted in `server.trusted_proxies`.
 
-In the container config, set `server.data_dir` to `/var/lib/aegiswol` and `admin.token_file` to `/etc/aegiswol/admin-token`. The image points `SERVER_SECRET` to the same persistent volume and reads `/etc/aegiswol/config.yaml`. Keep files `0600` and directories `0700`, owned by `10001:10001`:
+Prepare the private bind mount once, pair nodes, then start:
+
+```sh
+./scripts/compose-init.sh
+docker compose run --rm aegiswol addclient --name home-router-01 --description "home router"
+docker compose up -d --build --wait
+```
+
+`compose-init.sh` is idempotent. It copies [`deploy/docker/config.example.yaml`](../deploy/docker/config.example.yaml) to `docker-config/config.yaml`, generates a random Admin Token at `docker-config/admin-token`, and fixes ownership to UID `10001` from inside the image, which also works for rootless/UID-remapped Docker. The config mount stays writable only so CLI commands such as `addclient` can append clients.
+
+```sh
+docker compose ps
+docker compose logs -f aegiswol
+docker compose exec aegiswol aegiswol check-config
+docker compose down          # stop; keeps the named volume
+docker compose down -v       # deletes the database and SERVER_SECRET
+```
+
+Stop the stack before replacing credentials.
+
+### Raw `docker run` (equivalent, advanced)
+
+If Compose is unavailable, the same host-network layout can be started directly. In the container config, set `server.data_dir` to `/var/lib/aegiswol` and `admin.token_file` to `/etc/aegiswol/admin-token`; the image points `SERVER_SECRET` to the same persistent volume and reads `/etc/aegiswol/config.yaml`.
 
 ```sh
 install -m 0600 config.yaml docker-config/config.yaml
@@ -54,7 +76,7 @@ docker run --detach --name aegiswol --network host --read-only \
     aegiswol:local
 ```
 
-For rootless or UID-remapped Docker, apply the corresponding UID mapping. Never bake credentials into the image or relax key permissions to make the container start. Inspect `docker logs aegiswol` for startup failures. System layers follow the Python base image tag; runtime and build dependencies are pinned by the lock files.
+Inspect `docker logs aegiswol` for startup failures.
 
 ## fail2ban
 

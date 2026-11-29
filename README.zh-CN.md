@@ -14,12 +14,25 @@ Linux · Python 3.11+（需 `venv`、`pip`）· `make`
 
 ## 快速开始
 
+### 推荐：Docker Compose
+
+```sh
+./scripts/compose-init.sh
+docker compose run --rm aegiswol addclient --name home-router-01
+docker compose up -d --build --wait
+curl --fail --silent --show-error http://127.0.0.1:8080/readyz
+```
+
+详见[入门指南](docs/getting-started.md)与[部署文档](docs/deployment.md#docker-compose-recommended-on-linux)（英文）。
+
+### 本地开发
+
 ```sh
 make dev
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`make dev` 会安装锁定的依赖、创建权限为 `0600` 的开发配置文件和一个随机的 Admin Token，然后在 `127.0.0.1:8080` 上启动服务。代理请求头默认不被信任，管理端接口要求使用 HTTPS。生产环境部署参见[入门指南](docs/getting-started.md)。
+`make dev` 会安装锁定的依赖、创建权限为 `0600` 的开发配置文件和一个随机的 Admin Token，然后在 `127.0.0.1:8080` 上启动服务。代理请求头默认不被信任，管理端接口要求使用 HTTPS。
 
 ## 文档
 
@@ -36,7 +49,7 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 
 ## 参考
 
-[互操作性测试向量](aegiswol-v1-test-vectors.json) · [配置示例](config.example.yaml) · [Nginx 参考配置](deploy/nginx/aegiswol.conf) · [协议实现](aegiswol/protocol.py)
+[Compose 文件](docker-compose.yml) · [Docker 配置模板](deploy/docker/config.example.yaml) · [互操作性测试向量](aegiswol-v1-test-vectors.json) · [配置示例](config.example.yaml) · [Nginx 参考配置](deploy/nginx/aegiswol.conf) · [协议实现](aegiswol/protocol.py)
 
 `aegiswol/protocol.py` 定义了 v1 协议的字段与校验规则；测试向量文件则是固定的互操作性契约。
 

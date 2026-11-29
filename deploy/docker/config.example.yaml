@@ -1,0 +1,23 @@
+# Docker Compose deployment config for AegisWOL Server.
+# Copy to docker-config/config.yaml (mode 0600) before first start.
+# Unspecified keys keep the defaults from config.example.yaml.
+
+server:
+  # Host networking lets the host nginx reach the backend on loopback.
+  # Do not change to 0.0.0.0 and do not publish port 8080.
+  bind_host: "127.0.0.1"
+  port: 8080
+  data_dir: "/var/lib/aegiswol"
+  server_secret_file: "/var/lib/aegiswol/server_secret"
+  trusted_proxies: ["127.0.0.1/32", "::1/128"]
+  # Admin endpoints must be reached through the HTTPS reverse proxy.
+  allow_insecure_plain_http_debug: false
+
+admin:
+  token_env: "AEGISWOL_ADMIN_TOKEN"
+  token_file: "/etc/aegiswol/admin-token"
+
+clients: []
+# Pair LAN nodes with:
+#   docker compose run --rm aegiswol addclient --name home-router-01
+# The generated PSK is printed once; store it only on the client.

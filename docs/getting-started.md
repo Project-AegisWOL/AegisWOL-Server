@@ -15,7 +15,16 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 
 ## 2. Production installation
 
-From an empty data directory:
+```sh
+./scripts/compose-init.sh
+docker compose run --rm aegiswol addclient --name home-router-01 --description "home router"
+docker compose up -d --build --wait
+curl --fail --silent --show-error http://127.0.0.1:8080/readyz
+```
+
+ee [Deployment](deployment.md).
+
+### Alternative: bare-metal Python
 
 ```sh
 python3 -m venv .venv
@@ -30,7 +39,7 @@ install -m 0600 config.example.yaml config.yaml
 .venv/bin/aegiswol serve
 ```
 
-`addclient` prints the client ID and PSK once. Run it in a trusted terminal and transfer the PSK over a secure channel; do not leave it in shell history, logs or tickets. `aegiswol keygen` generates a standalone PSK. `check-config` initializes `SERVER_SECRET` on a validated path.
+`aegiswol keygen` generates a standalone PSK. `check-config` initializes `SERVER_SECRET` on a validated path.
 
 ## 3. Reverse proxy
 
@@ -46,11 +55,12 @@ Install the client on a device inside the target LAN. See AegisWOL-Client-Rust. 
 
 Now it's time to test -- wake a device. 
 
-Run on a trusted host holding the Admin Token file, with Bash and `jq`. Do not enable `set -x`. The helper passes the authorization header over stdin so the token never appears in the URL or process arguments. Substitute the HTTPS hostname, target MAC and LAN broadcast address.
+Run on a trusted host holding the Admin Token file, with Bash and `jq`. Do not enable `set -x`. The helper passes the authorization header over stdin so the token never appears in the URL or process arguments. Substitute the HTTPS hostname, target MAC and LAN broadcast address. For the recommended Compose deployment, set `AEGISWOL_ADMIN_TOKEN_FILE=docker-config/admin-token`; bare-metal installs use the default `data/admin-token`.
 
 ```sh
+TOKEN_FILE=${AEGISWOL_ADMIN_TOKEN_FILE:-data/admin-token}
 admin_call() {
-    { printf 'Authorization: Bearer '; tr -d '\r\n' < data/admin-token; printf '\n'; } |
+    { printf 'Authorization: Bearer '; tr -d '\r\n' < "$TOKEN_FILE"; printf '\n'; } |
         curl --silent --show-error --fail-with-body --header @- "$@"
 }
 BASE=https://wol.example.com

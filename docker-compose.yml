@@ -1,0 +1,35 @@
+services:
+  aegiswol:
+    build: .
+    image: aegiswol:local
+    container_name: aegiswol
+    restart: unless-stopped
+
+    # Linux host networking is intentional. The backend stays on 127.0.0.1:8080
+    # for the host nginx, so port 8080 is never published and trusted_proxies
+    # keeps trusting loopback only. See docs/deployment.md before changing this.
+    network_mode: host
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+
+    volumes:
+      # Kept writable so `docker compose run --rm aegiswol addclient ...` can
+      # append clients. The service itself does not rewrite the config.
+      - ./docker-config:/etc/aegiswol
+      - aegiswol-data:/var/lib/aegiswol
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=2).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  aegiswol-data:

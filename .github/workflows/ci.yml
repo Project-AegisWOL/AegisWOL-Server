@@ -35,33 +35,14 @@ jobs:
         run: pytest -q
       - name: Build distributions
         run: python -m build --no-isolation
-      - name: Build and start deployment image
+      - name: Validate deployment Compose stack
         if: matrix.python == '3.11'
         run: |
-          docker build -t aegiswol:ci .
-          config_dir=$(mktemp -d)
-          (
-            umask 077
-            cat > "$config_dir/config.yaml" <<'EOF'
-          server:
-            data_dir: /var/lib/aegiswol
-          admin:
-            token_file: /etc/aegiswol/admin-token
-          clients: []
-          EOF
-            aegiswol gen-admin-token > "$config_dir/admin-token"
-          )
-          sudo chown -R 10001:10001 "$config_dir"
-          docker volume create aegiswol-ci-data
-          trap 'docker logs aegiswol-ci || true; docker rm -f aegiswol-ci || true; docker volume rm aegiswol-ci-data || true' EXIT
-          docker run -d --name aegiswol-ci --network none --read-only \
-            --mount "type=bind,src=$config_dir,dst=/etc/aegiswol,readonly" \
-            --mount "type=volume,src=aegiswol-ci-data,dst=/var/lib/aegiswol" aegiswol:ci
-          for attempt in $(seq 30); do
-            if docker exec aegiswol-ci python -c \
-              'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/readyz", timeout=1).close()'; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+          docker compose config -q
+          ./scripts/compose-init.sh
+          docker compose up -d --build --wait
+          curl --fail --silent --show-error http://127.0.0.1:8080/readyz
+          docker compose logs aegiswol
+      - name: Tear down deployment Compose stack
+        if: always() && matrix.python == '3.11'
+        run: docker compose down -v --remove-orphans || true

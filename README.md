@@ -10,16 +10,29 @@ FastAPI · single-process Uvicorn · persistent SQLite.
 
 ## Requirements
 
-Linux · Python 3.11+ (`venv`, `pip`) · `make`
+Linux · Python 3.11+ (`venv`, `pip`) · `make`.
 
 ## Quick Start
+
+### Recommended: Docker Compose
+
+```sh
+./scripts/compose-init.sh
+docker compose run --rm aegiswol addclient --name home-router-01
+docker compose up -d --build --wait
+curl --fail --silent --show-error http://127.0.0.1:8080/readyz
+```
+
+See [Getting Started](docs/getting-started.md) and [Deployment](docs/deployment.md#docker-compose-recommended-on-linux).
+
+### Local development
 
 ```sh
 make dev
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`make dev` installs locked dependencies, creates a `0600` development config and a random Admin Token, then serves on `127.0.0.1:8080`. Proxy headers are untrusted and admin endpoints require HTTPS. For production setup, see [Getting Started](docs/getting-started.md).
+`make dev` installs locked dependencies, creates a `0600` development config and a random Admin Token, then serves on `127.0.0.1:8080`. Proxy headers are untrusted and admin endpoints require HTTPS.
 
 ## Documentation
 
@@ -34,7 +47,7 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 
 ## Reference
 
-[Interoperability vectors](aegiswol-v1-test-vectors.json) · [Configuration example](config.example.yaml) · [Nginx reference](deploy/nginx/aegiswol.conf) · [Protocol implementation](aegiswol/protocol.py)
+[Compose file](docker-compose.yml) · [Docker config template](deploy/docker/config.example.yaml) · [Interoperability vectors](aegiswol-v1-test-vectors.json) · [Configuration example](config.example.yaml) · [Nginx reference](deploy/nginx/aegiswol.conf) · [Protocol implementation](aegiswol/protocol.py)
 
 `aegiswol/protocol.py` defines the v1 fields and validation rules; the vectors file is the fixed interoperability contract.
 
