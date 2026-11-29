@@ -52,6 +52,10 @@ docker compose up -d --build --wait
 
 The image sets `aegiswol` as its `ENTRYPOINT`, so `docker compose run --rm aegiswol <subcommand>` passes the subcommand to the CLI directly. Use `--entrypoint` when an arbitrary filesystem tool is needed, as `compose-init.sh` does for `chown`.
 
+### Environment variables from `.env`
+
+Compose loads **every** variable in `.env` (next to `docker-compose.yml`) into the container; see [`.env.example`](../.env.example) for the supported names. The file is optional — the defaults in `docker-compose.yml` apply when it is absent.
+
 ### Port already in use
 
 8080 is only a default. If another service already holds it on the host, set a free loopback port once in `.env` (next to `docker-compose.yml`):

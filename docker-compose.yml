@@ -10,7 +10,12 @@ services:
     # trusting loopback only. See docs/deployment.md before changing this.
     # Set AEGISWOL_SERVER_PORT in .env if 8080 is already taken on the host.
     network_mode: host
+    env_file:
+      - path: .env
+        required: false
     environment:
+      - AEGISWOL_CONFIG_PATH=${AEGISWOL_CONFIG_PATH:-/etc/aegiswol/config.yaml}
+      - AEGISWOL_SERVER_SECRET_FILE=${AEGISWOL_SERVER_SECRET_FILE:-/var/lib/aegiswol/server_secret}
       - AEGISWOL_SERVER_PORT=${AEGISWOL_SERVER_PORT:-8080}
     command: ["serve", "--port", "${AEGISWOL_SERVER_PORT:-8080}"]
     read_only: true

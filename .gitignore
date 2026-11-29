@@ -21,3 +21,4 @@ dist/
 server_secret
 admin-token
 .workbuddy/
+.env
