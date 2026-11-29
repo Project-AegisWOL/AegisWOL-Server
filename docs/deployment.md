@@ -30,25 +30,30 @@ sqlite3 data/aegiswol.sqlite3 '.backup backups/aegiswol.sqlite3'
 
 Do not copy a live WAL-mode database file alone. When restoring an old snapshot, keep dispatch disabled until the original deadlines of active tasks in that snapshot have passed, to avoid replaying tasks whose ACKs were lost.
 
+### Fresh Server setup
+
+Start with the current example configuration and a fresh Server data directory or Docker volume. Register each router in WebUI or through the Admin API, then update its `client.conf` with the new PSK. Protect the persistent Server database and its backups as credentials.
+
 ## Credential rotation
 
 - **Admin Token:** generate a new random token, replace the credential and restart. Verify that no stale environment variable still overrides it. Query the original `task_id` instead of recreating the task with an old idempotency key across the rotation.
-- **Client PSK:** disable the node in configuration and restart. Replace the PSK on both ends during a maintenance window using `aegiswol keygen`, or provision a new identity. Tasks that have not expired may still be dispatched to the original identity before it is re-enabled.
+- **Client PSK:** delete the node in WebUI or the Admin API, then register it again and install the new PSK on the router. If the old identity has active tasks, wait for them to expire before reusing the ID.
 - **SERVER_SECRET:** stop the service, replace the secret file securely and restart. Every restart invalidates outstanding challenges.
 
 ## Docker Compose (recommended on Linux)
 
 [`docker-compose.yml`](../docker-compose.yml) is the recommended production deployment. It uses Linux host networking on purpose: the container joins the host network namespace, the backend stays bound to `127.0.0.1:8080`, port 8080 is never published, and `trusted_proxies` keeps trusting loopback only. The host Nginx still terminates TLS and is required for admin calls. Do not replace this with a bridge port publish without re-deriving the proxy trust boundary: a bridge peer becomes the TCP source address and would need to be trusted in `server.trusted_proxies`.
 
-Prepare the private bind mount once, pair nodes, then start:
+Prepare the private bind mount once, then start the service.
 
 ```sh
 ./scripts/compose-init.sh
-docker compose run --rm aegiswol addclient --name home-router-01 --description "home router"
 docker compose up -d --build --wait
 ```
 
-`compose-init.sh` is idempotent. It copies [`deploy/docker/config.example.yaml`](../deploy/docker/config.example.yaml) to `docker-config/config.yaml`, generates a random Admin Token at `docker-config/admin-token`, and fixes ownership to UID `10001` from inside the image, which also works for rootless/UID-remapped Docker. The config mount stays writable only so CLI commands such as `addclient` can append clients.
+`compose-init.sh` is idempotent. It copies [`deploy/docker/config.example.yaml`](../deploy/docker/config.example.yaml) to `docker-config/config.yaml`, generates a random Admin Token at `docker-config/admin-token`, and fixes ownership to UID `10001` from inside the image, which also works for rootless/UID-remapped Docker. The client registry lives in the `aegiswol-data` volume.
+
+Use WebUI or the Admin API while the service is running. For offline provisioning, stop the Server and run `docker compose run --rm aegiswol addclient --name home-router-01` against the same volume.
 
 The image sets `aegiswol` as its `ENTRYPOINT`, so `docker compose run --rm aegiswol <subcommand>` passes the subcommand to the CLI directly. Use `--entrypoint` when an arbitrary filesystem tool is needed, as `compose-init.sh` does for `chown`.
 

@@ -28,8 +28,7 @@ services:
       - /tmp:size=16m,mode=1777
 
     volumes:
-      # Kept writable so `docker compose run --rm aegiswol addclient ...` can
-      # append clients. The service itself does not rewrite the config.
+      # compose-init.sh sets ownership on this mount.
       - ./docker-config:/etc/aegiswol
       - aegiswol-data:/var/lib/aegiswol
 

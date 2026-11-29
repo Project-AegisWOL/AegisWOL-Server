@@ -34,11 +34,15 @@ async def disconnected(request: Request) -> None:
         pass
 
 
-def checkpoint(runtime: Runtime, node: Node, poll: Poll, gone: asyncio.Task[None]) -> None:
+def checkpoint(
+    runtime: Runtime, cid: str, node: Node, poll: Poll, gone: asyncio.Task[None]
+) -> None:
     if gone.done():
         raise ClientDisconnect
     if runtime.stop.is_set():
         raise APIError(503, "shutting_down", retry=1)
+    if runtime.nodes.get(cid) is not node:
+        raise AuthError("invalid_tag")
     if node.active is not poll:
         raise APIError(409, "poll_superseded")
 
@@ -60,10 +64,10 @@ async def collect(
     try:
         while True:
             async with node.lock:
-                checkpoint(runtime, node, poll, gone)
+                checkpoint(runtime, cid, node, poll, gone)
                 node.event.clear()
                 rows, retry_at, dispatched_at = await runtime.repo.dispatch(cid)
-                checkpoint(runtime, node, poll, gone)
+                checkpoint(runtime, cid, node, poll, gone)
                 now = time.monotonic()
                 if rows or immediate or now >= deadline:
                     return finish(rows, dispatched_at)
@@ -178,6 +182,8 @@ async def process_device(request: Request, runtime: Runtime, operation: Operatio
         async with node.lock:
             if runtime.stop.is_set():
                 raise APIError(503, "shutting_down", retry=1)
+            if runtime.nodes.get(cid) is not node:
+                raise AuthError("invalid_tag")
             now = int(runtime.clock.now())
             runtime.tickets.ensure_unused(jti, exp, now)
             if operation == "poll":

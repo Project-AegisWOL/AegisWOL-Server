@@ -115,7 +115,6 @@ def relay_factory() -> RelayFactory:
             directory = Path(tmp)
             port = available_port()
             origin = f"http://{HOST}:{port}"
-            keys = {f"router-{index:03}": secrets.token_bytes(32) for index in range(nodes)}
             token = secrets.token_hex(32)
             config = directory / "config.yaml"
             config.write_text(
@@ -129,7 +128,6 @@ def relay_factory() -> RelayFactory:
                             "trusted_proxies": [HOST],
                             **settings,
                         },
-                        "clients": [{"id": cid, "psk": b64(key)} for cid, key in keys.items()],
                     }
                 ),
                 encoding="utf-8",
@@ -144,6 +142,21 @@ def relay_factory() -> RelayFactory:
             env.pop("AEGISWOL_SERVER_SECRET_FILE", None)
             log = directory / "server.log"
             with serving([sys.executable, "-m", "aegiswol", "serve"], origin, log, env) as process:
+                keys = {}
+                with httpx.Client(base_url=origin, trust_env=False) as admin:
+                    for index in range(nodes):
+                        cid = f"router-{index:03}"
+                        response = admin.post(
+                            f"{ADMIN}/clients",
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "X-Forwarded-Proto": "https",
+                                "X-Forwarded-For": f"192.0.2.{index // 50 + 1}",
+                            },
+                            json={"client_id": cid},
+                        )
+                        assert response.status_code == 201, response.text
+                        keys[cid] = unb64(response.json()["psk"], 32)
                 yield Relay(origin, port, keys, token, process, env, log)
 
     return run

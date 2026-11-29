@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -17,18 +18,42 @@ import aiosqlite
 from pydantic import Field
 
 from .audit import audit
-from .config import Clock, ConfigError, ServerConfig, private_mode
-from .protocol import CapacityError, ClientID, Failure, ProtocolError, Target, task_id
+from .config import (
+    MAX_CLIENTS,
+    Clock,
+    ConfigError,
+    ServerConfig,
+    private_mode,
+)
+from .protocol import (
+    CapacityError,
+    ClientID,
+    Failure,
+    ProtocolError,
+    StrictModel,
+    Target,
+    task_id,
+)
 
 Row = sqlite3.Row
 Params = Sequence[Any]
 Result = TypeVar("Result")
 ACTIVE = "status IN ('PENDING','DISPATCHED')"
+SCHEMA_VERSION = 1
+SCHEMA_ERROR = "unsupported SQLite schema; use a fresh server data directory"
 # (task_id, 审计事件, 失败码)；只有 task_failure 带失败码。
 Change = tuple[str, str, str | None]
 
 
 class ConflictError(Exception):
+    pass
+
+
+class ClientAlreadyExists(Exception):
+    pass
+
+
+class ClientHasActiveTasks(Exception):
     pass
 
 
@@ -78,16 +103,58 @@ class Wake(Target):
         return hashlib.sha256(intent.encode()).hexdigest()
 
 
+class ClientCreate(StrictModel):
+    client_id: ClientID
+    description: Annotated[str, Field(max_length=256)] = ""
+
+
+async def check_schema(connection: aiosqlite.Connection, reserved: set[bytes]) -> bool:
+    [(version,)] = await connection.execute_fetchall("PRAGMA user_version")
+    if version == 0 and not await connection.execute_fetchall(
+        "SELECT 1 FROM sqlite_schema LIMIT 1"
+    ):
+        return False
+    if version != SCHEMA_VERSION:
+        raise ConfigError(SCHEMA_ERROR)
+    if not reserved.isdisjoint(
+        key for (key,) in await connection.execute_fetchall("SELECT psk FROM clients")
+    ):
+        raise ConfigError("long-term credentials must be independent")
+    return True
+
+
+async def check_credentials(path: Path, reserved: set[bytes]) -> None:
+    try:
+        private_mode(path.lstat(), path)
+    except FileNotFoundError:
+        return
+    try:
+        async with aiosqlite.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.75) as db:
+            await db.execute("BEGIN")
+            await check_schema(db, reserved)
+    except sqlite3.Error:
+        raise ConfigError("cannot read the SQLite client registry") from None
+
+
 class Repository:
-    def __init__(self, connection: aiosqlite.Connection, config: ServerConfig, clock: Clock):
+    def __init__(
+        self,
+        connection: aiosqlite.Connection,
+        config: ServerConfig,
+        clock: Clock,
+        reserved_psks: set[bytes],
+    ):
         self.connection = connection
         self.config = config
         self.clock = clock
         self.lock = asyncio.Lock()
         self.cooldowns: dict[str, float] = {}
+        self.reserved_psks = reserved_psks
 
     @classmethod
-    async def open(cls, path: Path, config: ServerConfig, clock: Clock) -> "Repository":
+    async def open(
+        cls, path: Path, config: ServerConfig, clock: Clock, reserved_psks: set[bytes]
+    ) -> "Repository":
         def prepare() -> None:
             flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
             descriptor = os.open(path, flags, 0o600)
@@ -103,18 +170,18 @@ class Repository:
         await asyncio.to_thread(prepare)
         connection = await aiosqlite.connect(path, isolation_level=None, timeout=0.75)
         connection.row_factory = Row
-        repository = cls(connection, config, clock)
+        repository = cls(connection, config, clock, reserved_psks)
         try:
             # aiosqlite.connect(timeout=0.75) 已设置 busy_timeout，无需重复 PRAGMA。
             await repository.write("PRAGMA foreign_keys=ON")
-            journal = await repository.one("PRAGMA journal_mode=WAL")
-            if journal is None or journal[0] != "wal":
-                raise ConfigError("SQLite WAL is unavailable")
             await repository.write("PRAGMA synchronous=FULL")
             check = await repository.one("PRAGMA quick_check")
             if not check or check[0] != "ok":
                 raise ConfigError("SQLite integrity check failed")
-            await repository.migrate()
+            await repository.initialize()
+            journal = await repository.one("PRAGMA journal_mode=WAL")
+            if journal is None or journal[0] != "wal":
+                raise ConfigError("SQLite WAL is unavailable")
             await repository.recover()
         except BaseException:
             await connection.close()
@@ -183,26 +250,54 @@ class Repository:
                 pending.exception()
             raise
 
-    async def migrate(self) -> None:
-        sql = await asyncio.to_thread(
-            files("aegiswol").joinpath("migrations/001_initial.sql").read_text, encoding="utf-8"
-        )
-
+    async def initialize(self) -> None:
         async def apply() -> None:
-            await self.write(
-                "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"
-            )
-            versions = [row[0] for row in await self.all("SELECT version FROM schema_migrations")]
-            if versions == [1]:
+            if await check_schema(self.connection, self.reserved_psks):
                 return
-            if versions:
-                raise ConfigError("unsupported SQLite schema version")
+            sql = await asyncio.to_thread(
+                files("aegiswol").joinpath("schema.sql").read_text, encoding="utf-8"
+            )
             for statement in sql.split(";"):
                 if statement.strip():
                     await self.write(statement)
-            await self.write("INSERT INTO schema_migrations VALUES (1)")
 
         await self.transaction(apply)
+
+    async def register_client(
+        self, client: ClientCreate, on_commit: Callable[[bytes], None] | None = None
+    ) -> bytes:
+        async def operation() -> bytes:
+            cid = client.client_id
+            if await self.one("SELECT 1 FROM clients WHERE id=?", (cid,)):
+                raise ClientAlreadyExists
+            if await self.one(
+                f"SELECT 1 FROM tasks WHERE client_id=? AND {ACTIVE} AND expires_at>? LIMIT 1",
+                (cid, self.clock.now()),
+            ):
+                raise ClientHasActiveTasks
+            count = await self.one("SELECT count(*) FROM clients")
+            assert count is not None
+            if count[0] >= MAX_CLIENTS:
+                raise CapacityError("client_registry")
+            while True:
+                key = secrets.token_bytes(32)
+                if key not in self.reserved_psks and await self.write(
+                    """INSERT INTO clients (id,description,psk) VALUES (?,?,?)
+                    ON CONFLICT(psk) DO NOTHING""",
+                    (cid, client.description, key),
+                ):
+                    break
+            await self.write("DELETE FROM client_presence WHERE client_id=?", (cid,))
+            return key
+
+        return await self.transaction(operation, on_commit)
+
+    async def delete_client(self, cid: str, on_commit: Callable[[None], None]) -> None:
+        async def operation() -> None:
+            await self.write("DELETE FROM clients WHERE id=?", (cid,))
+            await self.write("DELETE FROM client_presence WHERE client_id=?", (cid,))
+
+        await self.transaction(operation, on_commit)
 
     async def expire(self, now: float, cid: str | None = None) -> list[Row]:
         query = f"UPDATE tasks SET status='EXPIRED' WHERE {ACTIVE} AND expires_at<=?"
@@ -268,8 +363,11 @@ class Repository:
         owner: str,
         key: str,
         notify: Callable[[Row, bool], None] | None = None,
+        *,
+        check_client: Callable[[], None],
     ) -> tuple[Row, bool]:
         async def operation() -> tuple[Row, bool, list[Row]]:
+            check_client()
             now = self.clock.now()
             expired = await self.expire(now)
             digest = wake.digest()
@@ -333,7 +431,8 @@ class Repository:
 
     async def is_ready(self) -> bool:
         async with self.exclusive():
-            return await self.one("SELECT version FROM schema_migrations") is not None
+            row = await self.one("PRAGMA user_version")
+            return row is not None and row[0] == SCHEMA_VERSION
 
     async def get_presence(self, cid: str) -> Row | None:
         async with self.exclusive():
@@ -430,19 +529,23 @@ class Repository:
         )
         return items, next_cursor, presence, now
 
-    async def clients(self) -> tuple[dict[str, Row], dict[str, int]]:
-        async def operation() -> tuple[dict[str, Row], dict[str, int], list[Row]]:
-            expired = await self.expire(self.clock.now())
-            presence = await self.all("SELECT * FROM client_presence")
-            counts = await self.all(
-                f"SELECT client_id,count(*) FROM tasks WHERE {ACTIVE} GROUP BY client_id"
+    async def clients(self) -> tuple[list[Row], float]:
+        async def operation() -> tuple[list[Row], float, list[Row]]:
+            now = self.clock.now()
+            expired = await self.expire(now)
+            rows = await self.all(
+                f"""SELECT clients.*, last_seen_at, last_ip,
+                    (SELECT count(*) FROM tasks WHERE client_id=clients.id AND {ACTIVE})
+                    AS pending_task_count
+                FROM clients LEFT JOIN client_presence ON clients.id=client_presence.client_id
+                ORDER BY clients.id"""
             )
-            return {row[0]: row for row in presence}, {row[0]: row[1] for row in counts}, expired
+            return rows, now, expired
 
-        presence, counts, _ = await self.transaction(
+        rows, now, _ = await self.transaction(
             operation, lambda result: self.committed_expiry(result[2])
         )
-        return presence, counts
+        return rows, now
 
     async def report(
         self,

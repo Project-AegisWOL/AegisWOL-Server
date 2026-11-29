@@ -44,7 +44,10 @@ ErrorCode = Literal[
     "unauthorized",
     "https_required",
     "client_not_found",
-    "client_disabled",
+    "client_already_exists",
+    "client_has_active_tasks",
+    "client_etag_required",
+    "client_changed",
     "task_not_found",
     "not_found",
     "method_not_allowed",
@@ -64,7 +67,10 @@ ERRORS: dict[ErrorCode, str] = {
     "unauthorized": "authentication failed",
     "https_required": "management API requires HTTPS",
     "client_not_found": "client not found",
-    "client_disabled": "client is disabled",
+    "client_already_exists": "client is already registered",
+    "client_has_active_tasks": "wait for this client's previous tasks to expire",
+    "client_etag_required": "send the client's etag in If-Match",
+    "client_changed": "client registration has changed",
     "task_not_found": "task not found",
     "not_found": "not found",
     "method_not_allowed": "method not allowed",
@@ -149,6 +155,8 @@ def classify_route(path: str) -> str:
         return path
     if path.startswith(f"{ADMIN}/tasks/"):
         return f"{ADMIN}/tasks/{{task_id}}"
+    if path.startswith(f"{ADMIN}/clients/"):
+        return f"{ADMIN}/clients/{{client_id}}"
     return "other"
 
 

@@ -1,30 +1,37 @@
 import argparse
+import asyncio
 import logging
 import os
 import secrets
+import sqlite3
 import sys
 from pathlib import Path
 from types import FrameType
 
 import uvicorn
-import yaml
 from fastapi import FastAPI
 
 from .config import (
-    ClientConfig,
     Clock,
+    Config,
     ConfigError,
     admin_token,
-    atomic_write,
     config_path,
     instance_lock,
     load_config,
     prepare_data_dir,
+    reserved_psks,
     server_secret,
-    validate_credentials,
 )
-from .protocol import b64, client_id
+from .protocol import CapacityError, b64
 from .server import Runtime, create_app
+from .storage import (
+    ClientAlreadyExists,
+    ClientCreate,
+    ClientHasActiveTasks,
+    Repository,
+    check_credentials,
+)
 
 
 def listen_port(value: str) -> int:
@@ -56,6 +63,29 @@ class GracefulServer(uvicorn.Server):
         super().handle_exit(sig, frame)
 
 
+async def add_client(config: Config, client: ClientCreate) -> bytes:
+    directory = prepare_data_dir(config.server.data_dir)
+    try:
+        with instance_lock(directory):
+            token = admin_token(config.admin)
+            secret = server_secret(Path(config.server.server_secret_file))
+            repo = await Repository.open(
+                directory / "aegiswol.sqlite3", config.server, Clock(), reserved_psks(token, secret)
+            )
+            try:
+                return await repo.register_client(client)
+            finally:
+                await repo.connection.close()
+    except ClientAlreadyExists:
+        raise ConfigError("client already exists") from None
+    except ClientHasActiveTasks:
+        raise ConfigError("wait for this client's previous tasks to expire") from None
+    except CapacityError as exc:
+        raise ConfigError(f"client registry unavailable: {exc.reason}") from None
+    except sqlite3.Error:
+        raise ConfigError("cannot update the SQLite client registry") from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="aegiswol")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -80,34 +110,16 @@ def main() -> int:
         return 0
     path = config_path()
     try:
+        config = load_config(path)
         if args.command == "addclient":
-            cid = client_id(args.name)
-            if len(args.description) > 256:
-                raise ConfigError("description must contain at most 256 characters")
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with instance_lock(path.parent, "." + path.name + ".edit.lock"):
-                config = load_config(path, missing_ok=True, overrides=False)
-                if any(entry.id == cid for entry in config.clients):
-                    raise ConfigError("client already exists")
-                if len(config.clients) >= 8192:
-                    raise ConfigError("client configuration capacity reached")
-                key = b64(secrets.token_bytes(32))
-                config.clients.append(ClientConfig(id=cid, description=args.description, psk=key))
-                atomic_write(
-                    path,
-                    yaml.safe_dump(
-                        config.model_dump(),
-                        sort_keys=False,
-                        allow_unicode=True,
-                    ).encode(),
-                    replace=True,
-                )
+            client = ClientCreate(client_id=args.name, description=args.description)
+            key = b64(asyncio.run(add_client(config, client)))
             print(
-                f"Save to your client immediately, this will be shown only once:\nclient_id={cid}\npsk={key}"
+                f"Save to your client immediately, this will be shown only once:\n"
+                f"client_id={client.client_id}\npsk={key}"
             )
             return 0
 
-        config = load_config(path)
         if args.command == "serve" and args.port is not None:
             config.server.port = args.port
         if args.command == "check-config":
@@ -117,7 +129,7 @@ def main() -> int:
                 raise ConfigError(f"data_dir not writable: {data}")
             token = admin_token(config.admin)
             secret = server_secret(Path(config.server.server_secret_file))
-            validate_credentials(config, token, secret)
+            asyncio.run(check_credentials(data / "aegiswol.sqlite3", reserved_psks(token, secret)))
             print("configuration valid")
             return 0
 

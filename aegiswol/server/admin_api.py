@@ -7,12 +7,13 @@ from pydantic import ValidationError
 from starlette.responses import Response
 
 from ..audit import audit
-from ..protocol import ADMIN_LIMIT, ProtocolError, client_id, task_id
-from ..storage import Row, Wake
+from ..protocol import ADMIN_LIMIT, ProtocolError, b64, client_id, task_id
+from ..storage import ClientAlreadyExists, ClientCreate, ClientHasActiveTasks, Row, Wake
 from .boundary import ADMIN, APIError, iso, read_json_body, response
-from .runtime import Runtime
+from .runtime import Node, Runtime
 
 IDEMPOTENCY = re.compile(r"[A-Za-z0-9._:-]{16,128}", re.ASCII)
+CLIENT_ETAG = re.compile(r'"[0-9a-f]{32}"', re.ASCII)
 TASK_STATUSES = frozenset({"PENDING", "DISPATCHED", "ACKED", "EXPIRED"})
 TASK_LIST_PARAMS = frozenset({"client_id", "status", "limit", "cursor"})
 
@@ -107,11 +108,14 @@ async def wake(request: Request) -> Response:
         raise APIError(400, "invalid_request") from None
     if intent.ttl_seconds > runtime.settings.max_task_ttl_seconds:
         raise APIError(400, "invalid_request")
-    if intent.client_id in runtime.disabled_clients:
-        raise APIError(409, "client_disabled")
     node = runtime.nodes.get(intent.client_id)
     if node is None:
         raise APIError(404, "client_not_found")
+
+    def check_client() -> None:
+        # The registry and wake writes share the repository transaction lock.
+        if runtime.nodes.get(intent.client_id) is not node:
+            raise APIError(404, "client_not_found")
 
     def notify(row: Row, replayed: bool) -> None:
         if not replayed:
@@ -131,7 +135,9 @@ async def wake(request: Request) -> Response:
             admin_id=runtime.admin_id[:16],
         )
 
-    row, replayed = await runtime.repo.create(intent, runtime.admin_id, keys[0], notify)
+    row, replayed = await runtime.repo.create(
+        intent, runtime.admin_id, keys[0], notify, check_client=check_client
+    )
     headers = {"Idempotency-Replayed": "true"} if replayed else {}
     entry = (
         None
@@ -183,23 +189,25 @@ async def query_task(request: Request, identifier: str) -> Response:
 @router.get("/clients")
 async def clients(request: Request) -> Response:
     runtime: Runtime = request.app.state.runtime
-    presence, counts = await runtime.repo.clients()
+    rows, wall = await runtime.repo.clients()
     audit("admin_clients_list", ip=request.state.source_ip)
-    wall = runtime.clock.now()
     entries = []
-    for entry in sorted(runtime.cfg.clients, key=lambda item: item.id):
-        node = runtime.nodes.get(entry.id)
-        row = presence.get(entry.id)
+    for row in rows:
+        cid = row["id"]
+        node = runtime.nodes.get(cid)
+        if node is not None and node.key != row["psk"]:
+            node = None
+        presence = row if row["last_seen_at"] is not None else None
         entries.append(
             {
-                "client_id": entry.id,
-                "description": entry.description,
-                "enabled": entry.enabled,
-                "online": runtime.online(entry.id, row, wall=wall),
+                "client_id": cid,
+                "etag": runtime.client_etag(cid, row["psk"]),
+                "description": row["description"],
+                "online": node is not None and runtime.online(cid, presence, wall=wall),
                 "poll_in_progress": node is not None and node.active is not None,
-                "last_seen_at": iso(row["last_seen_at"]) if row else None,
-                "last_ip": row["last_ip"] if row else None,
-                "pending_task_count": counts.get(entry.id, 0),
+                "last_seen_at": iso(row["last_seen_at"]),
+                "last_ip": row["last_ip"],
+                "pending_task_count": row["pending_task_count"],
             }
         )
     waiting = sum(
@@ -211,3 +219,70 @@ async def clients(request: Request) -> Response:
             "metrics": {**runtime.metrics, "polls_waiting": waiting},
         }
     )
+
+
+@router.post("/clients")
+async def create_client(request: Request) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    try:
+        data = await read_json_body(request, ADMIN_LIMIT, runtime.settings.body_timeout_seconds)
+        client = ClientCreate.model_validate(data)
+    except (ValidationError, ProtocolError):
+        raise APIError(400, "invalid_request") from None
+
+    def registered(key: bytes) -> None:
+        runtime.nodes[client.client_id] = Node(key)
+        audit(
+            "admin_client_created",
+            client_id=client.client_id,
+            ip=request.state.source_ip,
+            admin_id=runtime.admin_id[:16],
+        )
+
+    try:
+        key = await runtime.repo.register_client(client, registered)
+    except ClientAlreadyExists:
+        raise APIError(409, "client_already_exists") from None
+    except ClientHasActiveTasks:
+        raise APIError(409, "client_has_active_tasks") from None
+    return response(
+        {**client.model_dump(), "psk": b64(key)},
+        201,
+        ETag=runtime.client_etag(client.client_id, key),
+    )
+
+
+@router.delete("/clients/{identifier}")
+async def delete_client(request: Request, identifier: str) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    try:
+        cid = client_id(identifier)
+    except ProtocolError:
+        raise APIError(400, "invalid_request") from None
+    tags = request.headers.getlist("if-match")
+    if not tags:
+        raise APIError(428, "client_etag_required")
+    if len(tags) != 1 or not CLIENT_ETAG.fullmatch(tags[0]):
+        raise APIError(400, "invalid_request")
+    node = runtime.nodes.get(cid)
+    if node is None:
+        raise APIError(404, "client_not_found")
+
+    def removed(_: None) -> None:
+        runtime.remove_node(cid)
+        audit(
+            "admin_client_deleted",
+            client_id=cid,
+            ip=request.state.source_ip,
+            admin_id=runtime.admin_id[:16],
+        )
+
+    async with node.lock:
+        if runtime.nodes.get(cid) is not node:
+            if cid not in runtime.nodes:
+                raise APIError(404, "client_not_found")
+            raise APIError(412, "client_changed")
+        if tags[0] != runtime.client_etag(cid, node.key):
+            raise APIError(412, "client_changed")
+        await runtime.repo.delete_client(cid, removed)
+    return Response(status_code=204)

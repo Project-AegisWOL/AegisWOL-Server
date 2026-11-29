@@ -23,11 +23,3 @@ server:
 admin:
   token_env: "AEGISWOL_ADMIN_TOKEN"
   token_file: "./data/admin-token"
-
-clients: []
-# 用 aegiswol addclient 添加节点，不要取消注释并使用以下占位符。
-# clients:
-#   - id: "home-router-01"
-#     description: "客厅 OpenWrt 主路由"
-#     enabled: true
-#     psk: "<REPLACE_WITH_BASE64_OF_32_RANDOM_BYTES>"

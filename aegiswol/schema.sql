@@ -1,3 +1,9 @@
+CREATE TABLE clients (
+    id TEXT PRIMARY KEY NOT NULL,
+    description TEXT NOT NULL,
+    psk BLOB NOT NULL UNIQUE CHECK (typeof(psk) = 'blob' AND length(psk) = 32)
+);
+
 CREATE TABLE tasks (
     task_id TEXT PRIMARY KEY,
     client_id TEXT NOT NULL,
@@ -40,3 +46,5 @@ CREATE TABLE client_presence (
     last_seen_at REAL NOT NULL,
     last_ip TEXT NOT NULL
 );
+
+PRAGMA user_version=1;

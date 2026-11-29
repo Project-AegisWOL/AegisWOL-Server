@@ -1,8 +1,11 @@
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,13 +17,12 @@ from aegiswol.config import (
     AdminConfig,
     Clock,
     ClockError,
-    Config,
     ConfigError,
     admin_token,
     load_config,
     prepare_data_dir,
+    reserved_psks,
     server_secret,
-    validate_credentials,
 )
 from aegiswol.protocol import b64, unb64
 
@@ -45,10 +47,7 @@ def private_file(path: Path, payload: bytes) -> Path:
         {"server": {"trusted_proxies": ["0.0.0.0/0"]}},
         {"server": {"allow_insecure_plain_http_debug": "true"}},
         {"server": {"allow_insecure_plain_http_debug": 1}},
-        {"clients": [{"id": "BadID", "psk": b64(bytes(32))}]},
-        {"clients": [{"id": "a", "psk": b64(bytes(31))}]},
-        {"clients": [{"id": "a", "psk": b64(bytes(32))}, {"id": "b", "psk": b64(bytes(32))}]},
-        {"clients": [{"id": "a", "psk": b64(bytes(32))}, {"id": "a", "psk": b64(bytes([1]) * 32)}]},
+        {"clients": []},
         {"admin": {"token": "not-allowed-inline"}},
     ],
 )
@@ -59,7 +58,7 @@ def test_invalid_config_fails_closed(tmp_path, config):
 
 
 def test_allow_insecure_plain_http_debug_default_and_explicit(tmp_path):
-    default_path = private_file(tmp_path / "default.yaml", b"clients: []\n")
+    default_path = private_file(tmp_path / "default.yaml", b"{}\n")
     assert load_config(default_path).server.allow_insecure_plain_http_debug is False
     debug_path = private_file(
         tmp_path / "debug.yaml",
@@ -72,7 +71,7 @@ def test_yaml_duplicates_and_permissions(tmp_path, monkeypatch):
     path = private_file(tmp_path / "config.yaml", b"server:\n  port: 8080\n  port: 8081\n")
     with pytest.raises(ConfigError, match="unique"):
         load_config(path)
-    private_file(path, b"clients: []")
+    private_file(path, b"{}")
     if os.name == "posix":
         path.chmod(0o644)
         with pytest.raises(ConfigError, match="0600"):
@@ -84,7 +83,7 @@ def test_yaml_duplicates_and_permissions(tmp_path, monkeypatch):
 
 
 def test_secret_and_token_environment_overrides_and_separation(tmp_path, monkeypatch):
-    path = private_file(tmp_path / "config.yaml", b"clients: []")
+    path = private_file(tmp_path / "config.yaml", b"{}")
     token_file = private_file(tmp_path / "token", b"i" * 64 + b"\n")
     secret_file = tmp_path / "permanent.key"
     monkeypatch.setenv("WEB_CONCURRENCY", "1")
@@ -103,12 +102,9 @@ def test_secret_and_token_environment_overrides_and_separation(tmp_path, monkeyp
     assert admin_token(credentials) == b"j" * 64
     monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", "k" * 64)
     assert admin_token(credentials) == b"k" * 64
-    validate_credentials(config, admin_token(credentials), first)
+    assert first in reserved_psks(admin_token(credentials), first)
     with pytest.raises(ConfigError, match="independent"):
-        validate_credentials(config, first.hex().encode(), first)
-    shared = Config.model_validate({"clients": [{"id": "router", "psk": b64(first)}]})
-    with pytest.raises(ConfigError, match="independent"):
-        validate_credentials(shared, admin_token(credentials), first)
+        reserved_psks(first.hex().encode(), first)
     monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", "short")
     with pytest.raises(ConfigError, match="32–512"):
         admin_token(credentials)
@@ -201,6 +197,7 @@ def test_cli_key_generation_and_single_registration(tmp_path, monkeypatch):
     config_path = tmp_path / "aegiswol.yaml"
     monkeypatch.setenv("AEGISWOL_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("WEB_CONCURRENCY", "1")
+    monkeypatch.delenv("AEGISWOL_SERVER_SECRET_FILE", raising=False)
 
     def cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -211,17 +208,31 @@ def test_cli_key_generation_and_single_registration(tmp_path, monkeypatch):
     assert key.returncode == 0 and len(unb64(key.stdout.strip(), 32)) == 32
     token = cli("gen-admin-token")
     assert token.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", token.stdout.strip())
-    added = cli("addclient", "--name", "test-router", "--description", "test")
-    assert added.returncode == 0, added.stderr
-    client = load_config(config_path).clients[0]
-    assert client.id == "test-router"
-    assert client.description == "test"
-    assert added.stdout.count(client.psk) == 1
-    assert client.psk != key.stdout.strip()
-    duplicate = cli("addclient", "--name", "test-router")
-    assert duplicate.returncode != 0
-    assert client.psk not in duplicate.stdout + duplicate.stderr
-    assert len(load_config(config_path).clients) == 1
+    monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", token.stdout.strip())
+    with tempfile.TemporaryDirectory(prefix=".aegiswol-cli-", dir=Path.cwd()) as directory:
+        path = Path(directory)
+        config = yaml.safe_dump(
+            {"server": {"data_dir": directory, "server_secret_file": str(path / "secret")}}
+        ).encode()
+        private_file(config_path, config)
+        added = cli("addclient", "--name", "test-router", "--description", "test")
+        assert added.returncode == 0, added.stderr
+        with closing(sqlite3.connect(path / "aegiswol.sqlite3")) as db:
+            [(cid, description, psk)] = db.execute("SELECT id,description,psk FROM clients")
+        assert (cid, description) == ("test-router", "test")
+        assert added.stdout.count(b64(psk)) == 1
+        assert b64(psk) != key.stdout.strip()
+        duplicate = cli("addclient", "--name", "test-router")
+        assert duplicate.returncode != 0
+        assert b64(psk) not in duplicate.stdout + duplicate.stderr
+        with config_module.instance_lock(path):
+            blocked = cli("addclient", "--name", "second-router")
+        assert blocked.returncode != 0 and "another instance" in blocked.stderr
+        assert config_path.read_bytes() == config
+        assert cli("check-config").returncode == 0
+        monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", psk.hex())
+        checked = cli("check-config")
+        assert checked.returncode != 0 and "must be independent" in checked.stderr
 
 
 def test_listen_port_argument_validation():

@@ -17,8 +17,3 @@ server:
 admin:
   token_env: "AEGISWOL_ADMIN_TOKEN"
   token_file: "/etc/aegiswol/admin-token"
-
-clients: []
-# Pair LAN nodes with:
-#   docker compose run --rm aegiswol addclient --name home-router-01
-# The generated PSK is printed once; store it only on the client.

@@ -5,9 +5,10 @@ import logging
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime
+from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,10 +51,8 @@ CLIENT_PATH = "/api/v1/client"
 ADMIN_PATH = "/api/v1/admin"
 ROUTER = "router-a"
 OTHER = "router-b"
-DISABLED = "router-c"
 KEY = bytes(range(32))
 OTHER_KEY = bytes(range(32, 64))
-DISABLED_KEY = bytes(range(64, 96))
 TARGET = {"client_id": ROUTER, "mac": "02:11:22:33:44:55", "broadcast_ipv4": "192.168.1.255"}
 
 
@@ -114,6 +113,18 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     @asynccontextmanager
     async def initialized(**settings: Any) -> AsyncIterator[Harness]:
+        db_path = data / "aegiswol.sqlite3"
+        if not db_path.exists():
+            with closing(sqlite3.connect(db_path)) as db:
+                db.executescript(
+                    files("aegiswol").joinpath("schema.sql").read_text(encoding="utf-8")
+                )
+                db.executemany(
+                    "INSERT INTO clients (id,description,psk) VALUES (?,?,?)",
+                    [(ROUTER, "Test router", KEY), (OTHER, "", OTHER_KEY)],
+                )
+                db.commit()
+            db_path.chmod(0o600)
         config_file.write_text(
             yaml.safe_dump(
                 {
@@ -127,11 +138,6 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                         "body_timeout_seconds": 0.08,
                         **settings,
                     },
-                    "clients": [
-                        {"id": ROUTER, "description": "Test router", "psk": b64(KEY)},
-                        {"id": OTHER, "psk": b64(OTHER_KEY)},
-                        {"id": DISABLED, "psk": b64(DISABLED_KEY), "enabled": False},
-                    ],
                 }
             ),
             encoding="utf-8",
@@ -434,12 +440,12 @@ async def test_batch_limit_and_stable_tie_breaking(launch, monkeypatch):
         assert [item["task_id"] for item in second["tasks"]] == [expected[-1]["task_id"]]
 
 
-async def test_unknown_disabled_wrong_key_and_credential_isolation(launch):
+async def test_unknown_client_wrong_key_and_credential_isolation(launch):
     async with launch() as env:
         target = await env.wake()
         issued = [
             await env.device.get(f"{CLIENT_PATH}/challenge", params={"client_id": cid})
-            for cid in (ROUTER, DISABLED, "router-z")
+            for cid in (ROUTER, "router-z")
         ]
         for result in issued:
             assert result.status_code == 200
@@ -450,8 +456,7 @@ async def test_unknown_disabled_wrong_key_and_credential_isolation(launch):
         auth_failures = []
         for cid, token, key in (
             (ROUTER, tickets[0], OTHER_KEY),
-            (DISABLED, tickets[1], DISABLED_KEY),
-            ("router-z", tickets[2], OTHER_KEY),
+            ("router-z", tickets[1], OTHER_KEY),
             (ROUTER, tickets[0], bytes.fromhex(ADMIN_TOKEN)),
         ):
             frame, _ = pack(token, cid=cid, key=key)
@@ -605,12 +610,6 @@ async def test_canonical_wake_targets_and_concurrent_idempotency(launch):
             headers={"Idempotency-Key": str(uuid4())},
         )
         error(missing_resp, 404, "client_not_found")
-        disabled_resp = await env.admin.post(
-            f"{ADMIN_PATH}/wake",
-            json={**TARGET, "client_id": DISABLED},
-            headers={"Idempotency-Key": str(uuid4())},
-        )
-        error(disabled_resp, 409, "client_disabled")
         await operation(env, await env.ticket(), "report", ack_task_ids=[identifier])
         replay = await env.wake(key=key)
         assert replay["task_id"] == identifier and replay["status"] == "ACKED"
@@ -1246,6 +1245,134 @@ async def test_shutdown_wakes_authenticated_poll(launch):
         assert (await env.device.get("/healthz")).status_code == 200
 
 
+async def test_server_rejects_old_database_without_changing_its_schema(launch, tmp_path):
+    path = tmp_path / "db" / "aegiswol.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        db.execute("INSERT INTO schema_migrations VALUES (1)")
+        db.commit()
+    path.chmod(0o600)
+    original = path.read_bytes()
+    with pytest.raises(ConfigError, match="use a fresh server data directory"):
+        async with launch():
+            pytest.fail("loaded an old database")
+    assert path.read_bytes() == original
+
+
+async def test_admin_registry_persists_changes(launch, wall_clock, caplog):
+    caplog.set_level(logging.INFO, logger="aegiswol")
+    url = f"{ADMIN_PATH}/clients"
+    new = {"client_id": "new-router", "description": "网关"}
+    async with launch() as env:
+        await operation(env, await env.ticket(), "report")
+        task_id = (await env.wake(ttl_seconds=5))["task_id"]
+        clients = await env.clients()
+        assert clients[ROUTER]["last_ip"] == "198.51.100.21"
+
+        error(await env.device.post(url, json=new, headers=ADMIN_HEADERS), 403, "https_required")
+        error(
+            await env.admin.delete(f"{url}/{ROUTER}", headers={"Authorization": ""}),
+            401,
+            "unauthorized",
+        )
+        error(await env.admin.post(url, json={**new, "psk": b64(KEY)}), 400, "invalid_request")
+        first, second = sorted(
+            await asyncio.gather(env.admin.post(url, json=new), env.admin.post(url, json=new)),
+            key=lambda result: result.status_code,
+        )
+        assert first.status_code == 201
+        assert first.headers["cache-control"] == "no-store"
+        psk = first.json()["psk"]
+        key = unb64(psk, 32)
+        assert first.json() == {**new, "psk": psk}
+        error(second, 409, "client_already_exists")
+        assert "psk" not in (await env.clients())[new["client_id"]]
+
+        queued = await env.wake(client_id=new["client_id"])
+        delivery = await operation(
+            env, await env.ticket(new["client_id"]), cid=new["client_id"], key=key
+        )
+        assert delivery["tasks"][0]["task_id"] == queued["task_id"]
+        await operation(
+            env,
+            delivery["next_challenge"],
+            "report",
+            cid=new["client_id"],
+            key=key,
+            ack_task_ids=[queued["task_id"]],
+        )
+        assert (await env.task(queued["task_id"]))["status"] == "ACKED"
+
+        old_tag = {"If-Match": clients[ROUTER]["etag"]}
+        error(await env.admin.delete(f"{url}/{ROUTER}"), 428, "client_etag_required")
+        error(
+            await env.admin.delete(f"{url}/{ROUTER}", headers={"If-Match": "*"}),
+            400,
+            "invalid_request",
+        )
+        assert (await env.admin.delete(f"{url}/{ROUTER}", headers=old_tag)).status_code == 204
+        error(await env.admin.delete(f"{url}/{ROUTER}", headers=old_tag), 404, "client_not_found")
+        error(await env.admin.post(url, json={"client_id": ROUTER}), 409, "client_has_active_tasks")
+        assert (await env.task(task_id))["status"] == "PENDING"
+        assert (await env.runtime.repo.get_presence(ROUTER)) is None
+        old_envelope, _ = pack(await env.ticket(ROUTER))
+        error(await env.device.post(f"{CLIENT_PATH}/poll", json=old_envelope), 401, "unauthorized")
+        assert psk not in caplog.text
+
+    async with launch() as env:
+        clients = await env.clients()
+        assert (
+            ROUTER not in clients and clients[new["client_id"]]["description"] == new["description"]
+        )
+        await operation(
+            env, await env.ticket(new["client_id"]), "report", cid=new["client_id"], key=key
+        )
+        wall_clock(6)
+        assert (await env.task(task_id))["status"] == "EXPIRED"
+        recreated = await env.admin.post(url, json={"client_id": ROUTER})
+        assert recreated.status_code == 201 and recreated.json()["psk"] != b64(KEY)
+        error(await env.admin.delete(f"{url}/{ROUTER}", headers=old_tag), 412, "client_changed")
+        current = (await env.clients())[ROUTER]
+        assert current["last_seen_at"] is None and current["etag"] == recreated.headers["etag"]
+
+
+async def test_client_revocation_ends_long_poll_and_rejects_stale_wake(launch, monkeypatch):
+    async with launch(poll_hold_seconds=2.0, max_polls=1) as env:
+        url = f"{ADMIN_PATH}/clients"
+        node = env.runtime.nodes[ROUTER]
+        envelope, _ = pack(await env.ticket())
+        submitting, resume = asyncio.Event(), asyncio.Event()
+        original = env.runtime.repo.create
+
+        async def delayed_create(*args, **kwargs):
+            submitting.set()
+            await resume.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(env.runtime.repo, "create", delayed_create)
+        async with asyncio.TaskGroup() as group:
+            poll = group.create_task(env.device.post(f"{CLIENT_PATH}/poll", json=envelope))
+            await until(lambda: node.active is not None and node.active.waiting)
+            wake = group.create_task(
+                env.admin.post(
+                    f"{ADMIN_PATH}/wake", headers={"Idempotency-Key": str(uuid4())}, json=TARGET
+                )
+            )
+            await asyncio.wait_for(submitting.wait(), 1)
+            try:
+                tag = (await env.clients())[ROUTER]["etag"]
+                revoked = await env.admin.delete(f"{url}/{ROUTER}", headers={"If-Match": tag})
+                assert revoked.status_code == 204
+                error(await asyncio.wait_for(poll, 0.5), 401, "unauthorized")
+                assert env.runtime.poll_count == 0
+                assert ROUTER not in env.runtime.node_limit.history
+                assert (await env.admin.post(url, json={"client_id": ROUTER})).status_code == 201
+            finally:
+                resume.set()
+            error(await wake, 404, "client_not_found")
+        assert (await env.clients())[ROUTER]["pending_task_count"] == 0
+
+
 async def test_challenge_20th_21st_rate_limit_and_bounded_anonymous_state(launch):
     async with launch(ip_buckets=2) as env:
         existing = await env.ticket()
@@ -1461,7 +1588,7 @@ async def test_history_cleanup_preserves_idempotency_links_and_active_tasks(laun
             env, await env.ticket(), "report", ack_task_ids=[original["task_id"]]
         )
         assert acked["ack_received"] == [original["task_id"]]
-        await env.runtime.repo.migrate()
+        await env.runtime.repo.initialize()
         assert (await env.task(original["task_id"]))["status"] == "ACKED"
 
         wall_clock(24 * 3600 + 1)

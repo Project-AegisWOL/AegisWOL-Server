@@ -48,7 +48,10 @@ class AuthError(Exception):
 
 class CapacityError(Exception):
     def __init__(
-        self, reason: Literal["task_queue", "database_wait", "ticket_cache", "poll_slots"]
+        self,
+        reason: Literal[
+            "task_queue", "database_wait", "ticket_cache", "poll_slots", "client_registry"
+        ],
     ):
         self.reason = reason
 

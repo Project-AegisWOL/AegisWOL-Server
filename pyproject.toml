@@ -26,7 +26,7 @@ aegiswol = "aegiswol.__main__:main"
 include = ["aegiswol*"]
 
 [tool.setuptools.package-data]
-aegiswol = ["migrations/*.sql"]
+aegiswol = ["schema.sql"]
 
 [tool.pytest.ini_options]
 # pytest's console script does not put the repo root on sys.path (unlike

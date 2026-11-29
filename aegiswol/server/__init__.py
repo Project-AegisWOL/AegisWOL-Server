@@ -16,8 +16,8 @@ from ..config import (
     instance_lock,
     load_config,
     prepare_data_dir,
+    reserved_psks,
     server_secret,
-    validate_credentials,
 )
 from ..storage import Repository
 from .admin_api import router as admin_router
@@ -38,32 +38,36 @@ def create_app(path: Path | None = None) -> FastAPI:
         # 审计事件是 INFO 级且必须始终写出；log_level 只调节框架日志。
         # 不要因为 root logger 被设为 WARNING 而静默丢掉审计。
         logger.setLevel(logging.INFO)
-        audit("configuration_loaded", configured_clients=len(cfg.clients))
+        audit("configuration_loaded")
         clock = Clock()
         directory = await asyncio.to_thread(prepare_data_dir, cfg.server.data_dir)
         with instance_lock(directory):
             token = await asyncio.to_thread(admin_token, cfg.admin)
             secret = await asyncio.to_thread(server_secret, Path(cfg.server.server_secret_file))
-            validate_credentials(cfg, token, secret)
-            repo = await Repository.open(directory / "aegiswol.sqlite3", cfg.server, clock)
-            runtime = app.state.runtime = Runtime(cfg, token, secret, clock, repo)
-            if cfg.server.allow_insecure_plain_http_debug:
-                logger.warning(
-                    "allow_insecure_plain_http_debug is enabled; management API accepts plain HTTP"
-                )
-                audit("insecure_plain_http_debug_enabled", bind_host=cfg.server.bind_host)
-            audit("startup", configured_clients=len(cfg.clients))
-            maintenance = asyncio.create_task(runtime.maintain())
+            repo = await Repository.open(
+                directory / "aegiswol.sqlite3", cfg.server, clock, reserved_psks(token, secret)
+            )
             try:
-                yield
-            finally:
-                runtime.stop.set()
+                clients = await repo.all("SELECT id,psk FROM clients")
+                runtime = app.state.runtime = Runtime(
+                    cfg.server, token, secret, clock, repo, clients
+                )
+                if cfg.server.allow_insecure_plain_http_debug:
+                    logger.warning(
+                        "allow_insecure_plain_http_debug is enabled; management API accepts plain HTTP"
+                    )
+                    audit("insecure_plain_http_debug_enabled", bind_host=cfg.server.bind_host)
+                audit("startup", configured_clients=len(clients))
+                maintenance = asyncio.create_task(runtime.maintain())
                 try:
-                    await maintenance
+                    yield
                 finally:
-                    async with repo.lock:
-                        await repo.connection.close()
-                    audit("shutdown")
+                    runtime.stop.set()
+                    await maintenance
+            finally:
+                async with repo.lock:
+                    await repo.connection.close()
+                audit("shutdown")
 
     app = FastAPI(
         lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False

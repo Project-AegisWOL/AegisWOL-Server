@@ -13,10 +13,18 @@
 | `GET` | `/api/v1/admin/tasks` | Admin Token over HTTPS |
 | `GET` | `/api/v1/admin/tasks/{task_id}` | Admin Token over HTTPS |
 | `GET` | `/api/v1/admin/clients` | Admin Token over HTTPS |
+| `POST` | `/api/v1/admin/clients` | Admin Token over HTTPS |
+| `DELETE` | `/api/v1/admin/clients/{client_id}` | Admin Token over HTTPS |
 
 `GET /api/v1/admin/tasks` accepts `client_id`, `status` (`PENDING`, `DISPATCHED`, `ACKED`, `EXPIRED`), `limit` (1–100) and an opaque `cursor`. `POST /api/v1/admin/wake` requires `client_id`, `mac`, `broadcast_ipv4`, an `Idempotency-Key` of 16–128 characters from `[A-Za-z0-9._:-]`, and optional `port` and `ttl_seconds`. It returns `202` with the task view; replays carry `Idempotency-Replayed: true`.
 
-Errors are JSON objects of the form `{"error": {"code": "...", "message": "..."}}` with the corresponding HTTP status. Codes: `invalid_body`, `invalid_request`, `unauthorized`, `https_required`, `client_not_found`, `client_disabled`, `task_not_found`, `not_found`, `method_not_allowed`, `idempotency_conflict`, `poll_superseded`, `body_too_large`, `unsupported_media_type`, `request_timeout`, `rate_limited`, `internal_error`, `unavailable`, `shutting_down`.
+Errors are JSON objects of the form `{"error": {"code": "...", "message": "..."}}` with the corresponding HTTP status.
+
+## Client registration
+
+- `POST /api/v1/admin/clients` takes a JSON object such as `{"client_id":"home-router-01","description":"Home router"}`. Use 1–64 lowercase ASCII letters, digits, underscores or hyphens, starting with a letter or digit. The optional description has a 256-character limit. A `201` response contains `client_id`, `description` and the generated 32-byte PSK in standard Base64. This is the only API response that returns the PSK. A duplicate ID returns `409 client_already_exists`. If the creation response is lost, check the list, then delete and re-register the client if you need new credentials.
+- `DELETE /api/v1/admin/clients/{client_id}` requires the client's `etag` from the list or the `ETag` header from creation. Send this value in `If-Match`, including its quotes. The response is `204` on removal, `404 client_not_found` for an absent client, `412 client_changed` for a different registration, or `428 client_etag_required` if the header is missing.
+- Removal revokes the PSK and ends the long poll. Tasks remain available for inspection and unfinished tasks expire at their original deadline. An already delivered task may still execute. Until the old tasks expire, reusing the ID returns `409 client_has_active_tasks`. Reuse an ID for the same logical router, since saved devices address it by ID.
 
 ## Task lifecycle
 
@@ -35,7 +43,7 @@ An idempotency key and the normalized request parameters identify one task. A ch
 ## Security boundaries
 
 - The protocol protects confidentiality, integrity and replay resistance of the business payload. HTTP still exposes `client_id`, source IP, message length and access timing. An active attacker can drop, delay, block or replay valid requests to cause denial of service; the protocol does not provide availability guarantees. Prefer TLS.
-- A leaked Admin Token permits wake submissions for any enabled node; there is no target ACL. Full compromise of the router or VPS exposes local credentials and associated tasks beyond protocol protection. Rely on host permissions, disk and backup protection, prompt rotation, and an independent security review before public exposure.
-- Multi-worker and multi-replica deployments, online rotation and target registries are not supported.
+- The Admin Token grants Server-wide Client management, wake submission and task inspection. Full compromise of the router or VPS exposes local credentials and associated tasks beyond protocol protection. Rely on host permissions, disk and backup protection, prompt rotation, and an independent security review before public exposure.
+- Run one Server worker against each registry.
 - The server only validates that `broadcast_ipv4` is an IPv4 address whose last octet is `255`; it does not verify that the address is a real directed broadcast for the target LAN (`255.255.255.255` is accepted). Confirm the target subnet on the management side.
 - Altering retry, polling or retention parameters requires corresponding changes on the client and reverse proxy.

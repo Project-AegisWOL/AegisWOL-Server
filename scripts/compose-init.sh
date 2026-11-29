@@ -39,6 +39,5 @@ docker compose run --rm --user root --cap-add CHOWN --cap-add DAC_READ_SEARCH \
 
 echo
 echo "Next steps:"
-echo "  docker compose run --rm aegiswol addclient --name home-router-01"
 echo "  docker compose up -d --build"
-echo "  # deploy the host nginx reverse proxy, then add the Admin Token to WebUI"
+echo "  # deploy the host nginx reverse proxy, then register nodes in WebUI"

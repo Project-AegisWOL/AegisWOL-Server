@@ -4,7 +4,7 @@
 |---|---|
 | `403 https_required` | Use HTTPS for admin calls; confirm the proxy overwrites `X-Forwarded-Proto` and that the TCP peer is listed in `trusted_proxies`. Never forge the header client-side. |
 | Admin `401` / `429` | Verify token injection precedence and restart after rotation; honour `Retry-After`; inspect `admin_auth_failed` and `rate_limited` events. |
-| Device `401` persists | Check PSK, client ID, `enabled` and server clock; discard the current ticket and re-acquire one while preserving queued ACKs. |
+| Device `401` persists | Verify that the client is registered and that its ID, PSK and server clock are correct. |
 | `PENDING` / `DISPATCHED` | Check last authentication and online state in `/clients`; correlate `task_dispatched` and `task_redispatched` with the `task_id`. `DISPATCHED` does not confirm downlink delivery. |
 | `EXPIRED` | Inspect `attempt_count`, `last_dispatched_at`, `last_failure_code` and `late_ack_at` for the `task_id`, then search the audit log (`rg --fixed-strings "$TASK_ID" /var/log/aegiswol/service.log`). `attempt_count=0` means no dispatch was committed; `udp_send_failed` indicates broadcast permissions or LAN routing. |
 | `ACKED` but the host is down | The client confirmed transmission. Check target NIC/BIOS WoL settings, suspended power, broadcast address and VLAN; capture packets on the target segment. |

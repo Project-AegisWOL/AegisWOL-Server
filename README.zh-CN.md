@@ -16,12 +16,11 @@ Linux · Python 3.11+（需 `venv`、`pip`）· `make`
 
 ```sh
 ./scripts/compose-init.sh
-docker compose run --rm aegiswol addclient --name home-router-01
 docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-详见[入门指南](docs/getting-started.md)与[部署文档](docs/deployment.md#docker-compose-recommended-on-linux)（英文）。
+配置 HTTPS 反向代理后，可通过 WebUI 或 Admin API 注册网关节点。详见[入门指南](docs/getting-started.md)与[部署文档](docs/deployment.md#docker-compose-recommended-on-linux)（英文）。
 
 ### 本地开发
 

@@ -5,14 +5,15 @@ import secrets
 import sqlite3
 import time
 from collections import Counter, OrderedDict, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 
 from fastapi import Request
 
 from ..audit import audit
-from ..config import Clock, ClockError, Config
-from ..protocol import CapacityError, UsedTickets, issue_challenge, unb64, verify_challenge
+from ..config import MAX_CLIENTS, Clock, ClockError, ServerConfig
+from ..protocol import CapacityError, UsedTickets, issue_challenge, verify_challenge
 from ..storage import Repository, Row
 from .boundary import APIError
 
@@ -24,6 +25,7 @@ METRIC_NAMES = (
     "capacity_poll_slots",
     "capacity_ticket_cache",
     "capacity_task_queue",
+    "capacity_client_registry",
     "capacity_database_wait",
     "sqlite_unavailable",
     "clock_unavailable",
@@ -87,9 +89,16 @@ class Node:
 
 
 class Runtime:
-    def __init__(self, cfg: Config, token: bytes, secret: bytes, clock: Clock, repo: Repository):
-        self.cfg = cfg
-        self.settings = cfg.server
+    def __init__(
+        self,
+        settings: ServerConfig,
+        token: bytes,
+        secret: bytes,
+        clock: Clock,
+        repo: Repository,
+        clients: Sequence[Row],
+    ):
+        self.settings = settings
         self.token_digest = hashlib.sha256(token).digest()
         self.admin_id = self.token_digest.hex()
         self.secret = secret
@@ -97,11 +106,8 @@ class Runtime:
         self.repo = repo
         self.boot = secrets.token_bytes(16)
         self.dummy = secrets.token_bytes(32)
-        self.nodes = {
-            entry.id: Node(unb64(entry.psk, 32)) for entry in cfg.clients if entry.enabled
-        }
-        self.disabled_clients = {entry.id for entry in cfg.clients if not entry.enabled}
-        self.trusted = [ip_network(value) for value in cfg.server.trusted_proxies]
+        self.nodes = {row["id"]: Node(row["psk"]) for row in clients}
+        self.trusted = [ip_network(value) for value in settings.trusted_proxies]
         self.tickets = UsedTickets(self.settings.used_jti_capacity)
         self.stop = asyncio.Event()
         self.poll_count = 0
@@ -111,7 +117,7 @@ class Runtime:
         self.post_limit = SlidingLimit(self.settings.device_per_ip, keys)
         self.admin_limit = SlidingLimit(self.settings.admin_per_ip, keys)
         self.bad_admin_limit = SlidingLimit(self.settings.admin_failures_per_ip, keys)
-        self.node_limit = SlidingLimit(self.settings.device_per_client, max(1, len(self.nodes)))
+        self.node_limit = SlidingLimit(self.settings.device_per_client, MAX_CLIENTS)
         self.limiters = (
             self.challenge_limit,
             self.post_limit,
@@ -137,6 +143,17 @@ class Runtime:
         if node.active is poll:
             node.active = None
             self.poll_count -= 1
+
+    def client_etag(self, cid: str, key: bytes) -> str:
+        message = b"client-registration\0" + cid.encode("ascii") + b"\0" + key
+        return f'"{hmac.digest(self.secret, message, "sha256")[:16].hex()}"'
+
+    def remove_node(self, cid: str) -> None:
+        node = self.nodes.pop(cid)
+        self.node_limit.history.pop(cid, None)
+        if poll := node.active:
+            self.release_poll(node, poll)
+            poll.replaced.set()
 
     def network(self, request: Request) -> tuple[str, bool]:
         try:

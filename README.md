@@ -16,12 +16,11 @@ Linux · Python 3.11+ (`venv`, `pip`) · `make`.
 
 ```sh
 ./scripts/compose-init.sh
-docker compose run --rm aegiswol addclient --name home-router-01
 docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-See [Getting Started](docs/getting-started.md) and [Deployment](docs/deployment.md#docker-compose-recommended-on-linux).
+After configuring the HTTPS reverse proxy, register routers in WebUI or through the Admin API. See [Getting Started](docs/getting-started.md) and [Deployment](docs/deployment.md#docker-compose-recommended-on-linux).
 
 ### Local development
 

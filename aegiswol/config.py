@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 import yaml
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import Field, ValidationError, model_validator
 from yaml.nodes import MappingNode
 
-from .protocol import BATCH_LIMIT, ClientID, Port, StrictModel, unb64
+from .protocol import BATCH_LIMIT, Port, StrictModel, unb64
 
 MIN_UTC = 1735689600
+MAX_CLIENTS = 8192
 Network = IPv4Network | IPv6Network
 
 
@@ -100,31 +101,9 @@ class AdminConfig(StrictModel):
     token_file: str | None = None
 
 
-class ClientConfig(StrictModel):
-    id: ClientID
-    description: Annotated[str, Field(max_length=256)] = ""
-    enabled: bool = True
-    psk: str = Field(repr=False)
-
-    @field_validator("psk")
-    @classmethod
-    def valid_psk(cls, value: str) -> str:
-        unb64(value, 32)
-        return value
-
-
 class Config(StrictModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     admin: AdminConfig = Field(default_factory=AdminConfig)
-    clients: Annotated[list[ClientConfig], Field(max_length=8192)] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def unique_clients(self) -> Self:
-        if len(self.clients) != len({client.id for client in self.clients}):
-            raise ValueError("duplicate client ID")
-        if len(self.clients) != len({client.psk for client in self.clients}):
-            raise ValueError("duplicate PSK")
-        return self
 
 
 def config_path() -> Path:
@@ -170,7 +149,7 @@ def sync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
-def atomic_write(path: Path, data: bytes, *, replace: bool) -> None:
+def atomic_create(path: Path, data: bytes) -> None:
     descriptor, name = tempfile.mkstemp(dir=path.parent)
     temp = Path(name)
     try:
@@ -178,30 +157,21 @@ def atomic_write(path: Path, data: bytes, *, replace: bool) -> None:
             writer.write(data)
             writer.flush()
             os.fsync(writer.fileno())
-        if replace:
-            temp.replace(path)
-        else:
-            os.link(temp, path)
+        os.link(temp, path)
         sync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)
 
 
-def load_config(path: Path, *, missing_ok: bool = False, overrides: bool = True) -> Config:
-    try:
-        raw = private_read(path, 2 * 1024 * 1024)
-    except FileNotFoundError:
-        if missing_ok:
-            return Config()
-        raise
+def load_config(path: Path) -> Config:
+    raw = private_read(path, 2 * 1024 * 1024)
     try:
         data = yaml.load(raw, Loader=UniqueLoader)
         config = Config.model_validate(data)
-        if overrides:
-            if override := os.environ.get("AEGISWOL_SERVER_SECRET_FILE"):
-                config.server.server_secret_file = override
-            if os.environ.get("WEB_CONCURRENCY", "1") != "1":
-                raise ConfigError("WEB_CONCURRENCY must be 1")
+        if override := os.environ.get("AEGISWOL_SERVER_SECRET_FILE"):
+            config.server.server_secret_file = override
+        if os.environ.get("WEB_CONCURRENCY", "1") != "1":
+            raise ConfigError("WEB_CONCURRENCY must be 1")
         return config
     except (ValueError, yaml.YAMLError, RecursionError) as exc:
         if isinstance(exc, ValidationError):
@@ -231,7 +201,7 @@ def server_secret(path: Path) -> bytes:
     except FileNotFoundError:
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
-            atomic_write(path, secrets.token_bytes(32), replace=False)
+            atomic_create(path, secrets.token_bytes(32))
         except FileExistsError:
             pass
         key = private_read(path, 32)
@@ -241,17 +211,16 @@ def server_secret(path: Path) -> bytes:
     return key
 
 
-def validate_credentials(config: Config, token: bytes, secret: bytes) -> None:
-    keys = {unb64(client.psk, 32) for client in config.clients}
-    keys.add(secret)
+def reserved_psks(token: bytes, secret: bytes) -> set[bytes]:
     forms = {token}
     for decode in (bytes.fromhex, lambda value: unb64(value, 32)):
         try:
             forms.add(decode(token.decode("ascii")))
         except ValueError:
             pass
-    if len(keys) != len(config.clients) + 1 or keys.intersection(forms):
+    if secret in forms:
         raise ConfigError("long-term credentials must be independent")
+    return forms | {secret}
 
 
 def prepare_data_dir(value: str) -> Path:
@@ -277,10 +246,10 @@ def prepare_data_dir(value: str) -> Path:
 
 
 @contextmanager
-def instance_lock(directory: Path, name: str = "instance.lock") -> Iterator[None]:
+def instance_lock(directory: Path) -> Iterator[None]:
     import fcntl
 
-    path = directory / name
+    path = directory / "instance.lock"
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         private_mode(os.fstat(descriptor), path)

@@ -17,7 +17,6 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 
 ```sh
 ./scripts/compose-init.sh
-docker compose run --rm aegiswol addclient --name home-router-01 --description "home router"
 docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
@@ -34,7 +33,6 @@ umask 077
 install -d -m 0700 data
 install -m 0600 config.example.yaml config.yaml
 .venv/bin/aegiswol gen-admin-token > data/admin-token
-.venv/bin/aegiswol addclient --name home-router-01 --description "home router"
 .venv/bin/aegiswol check-config
 .venv/bin/aegiswol serve
 ```
@@ -49,7 +47,9 @@ To serve under a subdirectory such as `https://services.remiki.ren/aegiswol-serv
 
 ## 4. LAN client
 
-Install the client on a device inside the target LAN. See AegisWOL-Client-Rust. The client must be able to reach the server over HTTPS and have permission to send UDP broadcasts on the LAN interface. The client ID and PSK must match the server's configuration.
+Install the client on a device inside the target LAN. See AegisWOL-Client-Rust. The client must be able to reach the server over HTTPS and have permission to send UDP broadcasts on the LAN interface.
+
+Register node with [Admin API](protocol.md#client-registration), Then copy the returned client ID and PSK to `client.conf`.
 
 ## 5. First wake
 

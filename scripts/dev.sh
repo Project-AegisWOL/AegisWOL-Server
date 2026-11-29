@@ -28,7 +28,6 @@ server:
   server_secret_file: "./data/server_secret"
 admin:
   token_file: "./data/admin-token"
-clients: []
 EOF
     )
 fi
