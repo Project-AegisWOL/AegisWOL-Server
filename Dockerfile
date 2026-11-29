@@ -17,6 +17,6 @@ USER 10001:10001
 VOLUME ["/var/lib/aegiswol"]
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
-    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=2).close()"]
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('AEGISWOL_SERVER_PORT', '8080') + '/readyz', timeout=2).close()"]
 ENTRYPOINT ["aegiswol"]
 CMD ["serve"]

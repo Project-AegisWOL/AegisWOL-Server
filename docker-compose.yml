@@ -5,10 +5,14 @@ services:
     container_name: aegiswol
     restart: unless-stopped
 
-    # Linux host networking is intentional. The backend stays on 127.0.0.1:8080
-    # for the host nginx, so port 8080 is never published and trusted_proxies
-    # keeps trusting loopback only. See docs/deployment.md before changing this.
+    # Linux host networking is intentional. The backend stays on loopback for
+    # the host nginx, so it is never published and trusted_proxies keeps
+    # trusting loopback only. See docs/deployment.md before changing this.
+    # Set AEGISWOL_SERVER_PORT in .env if 8080 is already taken on the host.
     network_mode: host
+    environment:
+      - AEGISWOL_SERVER_PORT=${AEGISWOL_SERVER_PORT:-8080}
+    command: ["serve", "--port", "${AEGISWOL_SERVER_PORT:-8080}"]
     read_only: true
     cap_drop:
       - ALL
@@ -25,7 +29,7 @@ services:
       - aegiswol-data:/var/lib/aegiswol
 
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=2).close()"]
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['AEGISWOL_SERVER_PORT'] + '/readyz', timeout=2).close()"]
       interval: 30s
       timeout: 5s
       retries: 3

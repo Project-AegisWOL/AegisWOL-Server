@@ -52,6 +52,16 @@ docker compose up -d --build --wait
 
 The image sets `aegiswol` as its `ENTRYPOINT`, so `docker compose run --rm aegiswol <subcommand>` passes the subcommand to the CLI directly. Use `--entrypoint` when an arbitrary filesystem tool is needed, as `compose-init.sh` does for `chown`.
 
+### Port already in use
+
+8080 is only a default. If another service already holds it on the host, set a free loopback port once in `.env` (next to `docker-compose.yml`):
+
+```sh
+AEGISWOL_SERVER_PORT=18080
+```
+
+Compose passes this value to `serve --port`. The backend still binds `127.0.0.1` inside the host network namespace: no port is published, and `trusted_proxies` remains loopback-only. Update every `proxy_pass http://127.0.0.1:8080` in the host Nginx configuration (including the examples in `docs/reverse-proxy-subpath.md`) to the new port before restarting.
+
 ```sh
 docker compose ps
 docker compose logs -f aegiswol

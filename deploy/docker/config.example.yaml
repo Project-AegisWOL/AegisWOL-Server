@@ -4,8 +4,9 @@
 
 server:
   # Host networking lets the host nginx reach the backend on loopback.
-  # Do not change to 0.0.0.0 and do not publish port 8080.
+  # Do not change to 0.0.0.0 and do not publish this port.
   bind_host: "127.0.0.1"
+  # Compose overrides this with AEGISWOL_SERVER_PORT from .env (default 8080).
   port: 8080
   data_dir: "/var/lib/aegiswol"
   server_secret_file: "/var/lib/aegiswol/server_secret"

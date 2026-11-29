@@ -27,6 +27,23 @@ from .protocol import b64, client_id
 from .server import Runtime, create_app
 
 
+def listen_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a port number, got {value!r}") from None
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be between 1 and 65535, got {port}")
+    return port
+
+
+def listen_address_error(host: str, port: int) -> ConfigError:
+    return ConfigError(
+        f"listen address {host}:{port} is already in use; "
+        "change server.port in config.yaml (or pass serve --port), "
+    )
+
+
 class GracefulServer(uvicorn.Server):
     def __init__(self, config: uvicorn.Config, app: FastAPI):
         super().__init__(config)
@@ -42,7 +59,12 @@ class GracefulServer(uvicorn.Server):
 def main() -> int:
     parser = argparse.ArgumentParser(prog="aegiswol")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("serve")
+    serve = commands.add_parser("serve")
+    serve.add_argument(
+        "--port",
+        type=listen_port,
+        help="Override server.port when the default is occupied by another service",
+    )
     commands.add_parser("check-config")
     commands.add_parser("keygen")
     commands.add_parser("gen-admin-token")
@@ -86,6 +108,8 @@ def main() -> int:
             return 0
 
         config = load_config(path)
+        if args.command == "serve" and args.port is not None:
+            config.server.port = args.port
         if args.command == "check-config":
             Clock()
             data = prepare_data_dir(config.server.data_dir)
@@ -117,7 +141,14 @@ def main() -> int:
             ),
             app,
         )
-        runner.run()
+        try:
+            runner.run()
+        except SystemExit as exit_status:
+            # uvicorn converts a bind failure into sys.exit(1). Keep the
+            # instance-lock error from process startup ahead of this one.
+            if exit_status.code == 1 and not runner.started:
+                raise listen_address_error(config.server.bind_host, config.server.port) from None
+            raise
         return 0 if runner.started else 1
     except (ConfigError, OSError):
         print(f"configuration or startup error: {sys.exc_info()[1]}", file=sys.stderr)

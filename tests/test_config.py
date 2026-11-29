@@ -222,3 +222,23 @@ def test_cli_key_generation_and_single_registration(tmp_path, monkeypatch):
     assert duplicate.returncode != 0
     assert client.psk not in duplicate.stdout + duplicate.stderr
     assert len(load_config(config_path).clients) == 1
+
+
+def test_listen_port_argument_validation():
+    import argparse
+
+    from aegiswol.__main__ import listen_port
+
+    assert listen_port("8081") == 8081
+    for value in ("0", "65536", "http"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            listen_port(value)
+
+
+def test_bind_failure_message_is_actionable():
+    from aegiswol.__main__ import listen_address_error
+
+    message = str(listen_address_error("127.0.0.1", 18080))
+    assert "already in use" in message
+    assert "18080" in message
+    assert "--port" in message
