@@ -39,3 +39,16 @@ def test_dotenv_example_lists_every_supported_variable() -> None:
         "WEB_CONCURRENCY",
     ):
         assert f"# {name}=" in example
+
+
+def test_compose_init_chowns_to_image_uid_with_required_capabilities() -> None:
+    script = ROOT / "scripts" / "compose-init.sh"
+    text = script.read_text(encoding="utf-8")
+
+    assert "--user root" in text
+    assert "--cap-add CHOWN --cap-add DAC_READ_SEARCH" in text
+    assert "--entrypoint chown" in text
+    assert "-R 10001:10001" in text
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "USER 10001:10001" in dockerfile
