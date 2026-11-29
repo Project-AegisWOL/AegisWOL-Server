@@ -22,7 +22,7 @@ docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-ee [Deployment](deployment.md).
+See [Deployment](deployment.md).
 
 ### Alternative: bare-metal Python
 
