@@ -30,8 +30,12 @@ fi
 
 # Set ownership from inside the image so rootless / UID-remapped Docker works.
 # The image ENTRYPOINT is `aegiswol`, so filesystem tools need an override.
-docker compose run --rm --user root --cap-add CHOWN --entrypoint chown \
-    aegiswol -R 10001:10001 /etc/aegiswol
+# cap_drop: ALL leaves this run with no capabilities. Besides CAP_CHOWN (the
+# chown(2) itself), recursive chown must readdir/traverse the 0700 bind mount
+# owned by the invoking host user; on rootful dockerd (CI runners) container
+# root is a different uid, so CAP_DAC_READ_SEARCH is required as well.
+docker compose run --rm --user root --cap-add CHOWN --cap-add DAC_READ_SEARCH \
+    --entrypoint chown aegiswol -R 10001:10001 /etc/aegiswol
 
 echo
 echo "Next steps:"
