@@ -20,7 +20,7 @@ docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-After configuring the HTTPS reverse proxy, register routers in WebUI or through the Admin API. See [Getting Started](docs/getting-started.md) and [Deployment](docs/deployment.md#docker-compose-recommended-on-linux).
+After configuring the HTTPS reverse proxy, register routers in WebUI or through the API. See [Getting Started](docs/getting-started.md) and [Deployment](docs/deployment.md#docker-compose-recommended-on-linux).
 
 ### Local development
 
@@ -29,7 +29,7 @@ make dev
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`make dev` installs locked dependencies, creates a `0600` development config and a random Admin Token, then serves on `127.0.0.1:8080`. Proxy headers are untrusted and admin endpoints require HTTPS.
+`make dev` installs locked dependencies, creates a `0600` development config and a random Superadmin Token, then serves on `127.0.0.1:8080`. Proxy headers are untrusted and admin endpoints require HTTPS.
 
 ## Documentation
 

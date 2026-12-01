@@ -1,6 +1,6 @@
 # Reverse Proxy under a Subpath
 
-AegisWOL Server registers every route at the ASGI root: `/api/v1/client/*`, `/api/v1/admin/*`, `/healthz` and `/readyz` (see [Protocol and API](protocol.md)). It does not set `root_path` and it never emits absolute URLs. To serve it from a subdirectory such as `https://services.remiki.ren/aegiswol-server/`, keep the backend bound to loopback and have the reverse proxy **strip the mount prefix before forwarding**. No change to the server itself is needed for the path.
+AegisWOL Server registers every route at the ASGI root: `/api/v1/client/*`, `/api/v1/admin/*`, `/api/v1/superadmin/*`, `/healthz` and `/readyz` (see [Protocol and API](protocol.md)). It does not set `root_path` and it never emits absolute URLs. To serve it from a subdirectory such as `https://services.remiki.ren/aegiswol-server/`, keep the backend bound to loopback and have the reverse proxy **strip the mount prefix before forwarding**. No change to the server itself is needed for the path.
 
 | Public URL | Path seen by the backend |
 |---|---|
@@ -52,6 +52,8 @@ server {
     }
     location = /aegiswol-server/api/v1/admin { return 403; }
     location ^~ /aegiswol-server/api/v1/admin/ { return 403; }
+    location = /aegiswol-server/api/v1/superadmin { return 403; }
+    location ^~ /aegiswol-server/api/v1/superadmin/ { return 403; }
     location / { return 404; }
 }
 
@@ -92,6 +94,10 @@ server {
         client_max_body_size 32k;
         proxy_pass http://127.0.0.1:8080/api/v1/admin/;
     }
+    location ^~ /aegiswol-server/api/v1/superadmin/ {
+        client_max_body_size 2m;
+        proxy_pass http://127.0.0.1:8080/api/v1/superadmin/;
+    }
     location = /aegiswol-server/healthz {
         proxy_pass http://127.0.0.1:8080/healthz;
     }
@@ -119,7 +125,7 @@ Both consumers append the endpoint paths to a base URL and preserve a path prefi
 
 - **Rust client:** set `server_url = https://services.remiki.ren/aegiswol-server` in `config.example.conf` style configs. The CLI `--server-url` and `AEGISWOL_SERVER_URL` take precedence. For OpenWrt: `uci set aegiswol.main.server_url='https://services.remiki.ren/aegiswol-server' && uci commit aegiswol`. A trailing `/` is optional; query strings and fragments are rejected.
 - **WebUI:** on the **Servers** page set the server's **Base URL** to `https://services.remiki.ren/aegiswol-server`. This is the per-server `base_url` field, not `server.public_base_url` in the WebUI's own `config.yaml` (which is the WebUI's external address). If `egress.mode` is `allowlist`, also add `services.remiki.ren` to `egress.allowed_hosts`; keep `allow_insecure_http: false`.
-- **Admin `curl`:** set `BASE=https://services.remiki.ren/aegiswol-server` in the helper from [Getting Started](getting-started.md#5-first-wake) and append the usual `/api/v1/admin/...` paths. Admin calls must start as HTTPS; a token already sent over port 80 cannot be reclaimed.
+- **Admin `curl`:** set `BASE=https://services.remiki.ren/aegiswol-server` in the helper from [Getting Started](getting-started.md#5-first-wake-via-the-api) and use the same management API paths. Admin calls must start as HTTPS; a token already sent over port 80 cannot be reclaimed.
 
 ## Verification
 
@@ -131,10 +137,10 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 # 404: the unmounted root path is not proxied
 curl -sS -o /dev/null -w '%{http_code}\n' \
     https://services.remiki.ren/api/v1/admin/clients
-# authenticated admin call (token passed via stdin, never in argv)
-{ printf 'Authorization: Bearer '; tr -d '\r\n' < data/admin-token; printf '\n'; } |
+# authenticated Superadmin call (token passed via stdin)
+{ printf 'Authorization: Bearer '; tr -d '\r\n' < data/superadmin-token; printf '\n'; } |
     curl --fail --silent --show-error --header @- \
-        https://services.remiki.ren/aegiswol-server/api/v1/admin/clients
+        https://services.remiki.ren/aegiswol-server/api/v1/superadmin/clients
 ```
 
-The health check and the authenticated call should return `{"status":"ok"}` and the client list respectively. Then wake a device using the prefixed `BASE`, confirm the task reaches `ACKED`, and check the service log: `route=/api/v1/admin/clients` (not `/aegiswol-server/...`) confirms the prefix is being stripped. If clients return `404` or admin calls return `403 https_required`, recheck the `proxy_pass` URI and `trusted_proxies` first.
+The health check and the authenticated call should return `{"status":"ok"}` and the client list respectively. Then wake a device using the prefixed `BASE`, confirm the task reaches `ACKED`, and check the service log: `route=/api/v1/superadmin/clients` confirms the prefix is being stripped. If clients return `404` or admin calls return `403 https_required`, recheck the `proxy_pass` URI and `trusted_proxies` first.

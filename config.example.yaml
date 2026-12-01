@@ -20,6 +20,6 @@ server:
   idempotency_retention_hours: 24
   log_level: "INFO"
 
-admin:
-  token_env: "AEGISWOL_ADMIN_TOKEN"
-  token_file: "./data/admin-token"
+superadmin:
+  token_env: "AEGISWOL_SUPERADMIN_TOKEN"
+  token_file: "./data/superadmin-token"

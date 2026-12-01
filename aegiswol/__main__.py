@@ -15,13 +15,13 @@ from .config import (
     Clock,
     Config,
     ConfigError,
-    admin_token,
     config_path,
     instance_lock,
     load_config,
     prepare_data_dir,
     reserved_psks,
     server_secret,
+    superadmin_token,
 )
 from .protocol import CapacityError, b64
 from .server import Runtime, create_app
@@ -67,7 +67,7 @@ async def add_client(config: Config, client: ClientCreate) -> bytes:
     directory = prepare_data_dir(config.server.data_dir)
     try:
         with instance_lock(directory):
-            token = admin_token(config.admin)
+            token = superadmin_token(config.superadmin)
             secret = server_secret(Path(config.server.server_secret_file))
             repo = await Repository.open(
                 directory / "aegiswol.sqlite3", config.server, Clock(), reserved_psks(token, secret)
@@ -97,7 +97,7 @@ def main() -> int:
     )
     commands.add_parser("check-config")
     commands.add_parser("keygen")
-    commands.add_parser("gen-admin-token")
+    commands.add_parser("gen-superadmin-token")
     add = commands.add_parser("addclient")
     add.add_argument("--name", required=True)
     add.add_argument("--description", default="")
@@ -105,7 +105,7 @@ def main() -> int:
     if args.command == "keygen":
         print(b64(secrets.token_bytes(32)))
         return 0
-    if args.command == "gen-admin-token":
+    if args.command == "gen-superadmin-token":
         print(secrets.token_hex(32))
         return 0
     path = config_path()
@@ -127,7 +127,7 @@ def main() -> int:
             data = prepare_data_dir(config.server.data_dir)
             if not os.access(data, os.W_OK | os.X_OK):
                 raise ConfigError(f"data_dir not writable: {data}")
-            token = admin_token(config.admin)
+            token = superadmin_token(config.superadmin)
             secret = server_secret(Path(config.server.server_secret_file))
             asyncio.run(check_credentials(data / "aegiswol.sqlite3", reserved_psks(token, secret)))
             print("configuration valid")

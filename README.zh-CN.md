@@ -20,7 +20,7 @@ docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-配置 HTTPS 反向代理后，可通过 WebUI 或 Admin API 注册网关节点。详见[入门指南](docs/getting-started.md)与[部署文档](docs/deployment.md#docker-compose-recommended-on-linux)（英文）。
+配置 HTTPS 反向代理后，可通过 WebUI 或 API 注册网关。详见[入门指南](docs/getting-started.md)与[部署文档](docs/deployment.md#docker-compose-recommended-on-linux)（英文）。
 
 ### 本地开发
 
@@ -29,7 +29,7 @@ make dev
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`make dev` 会安装锁定的依赖、创建权限为 `0600` 的开发配置文件和一个随机的 Admin Token，然后在 `127.0.0.1:8080` 上启动服务。代理请求头默认不被信任，管理端接口要求使用 HTTPS。
+`make dev` 会安装锁定的依赖、创建权限为 `0600` 的开发配置文件和一个随机的 Superadmin Token，然后在 `127.0.0.1:8080` 上启动服务。代理请求头默认不被信任，管理端接口要求使用 HTTPS。
 
 ## 文档
 

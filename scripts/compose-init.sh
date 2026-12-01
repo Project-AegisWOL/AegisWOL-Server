@@ -13,19 +13,19 @@ if [[ ! -f "$config_dir/config.yaml" ]]; then
     echo "created $config_dir/config.yaml"
 fi
 
-if [[ ! -s "$config_dir/admin-token" ]]; then
+if [[ ! -s "$config_dir/superadmin-token" ]]; then
     # Build first so build logs cannot contaminate the redirected token.
     docker compose build
-    output=$(docker compose run --rm aegiswol gen-admin-token)
+    output=$(docker compose run --rm aegiswol gen-superadmin-token)
     # Compose may print volume/network status lines; keep only the token.
     token=$(printf '%s\n' "$output" | grep -Eo '^[0-9a-f]{64}$' | tail -n 1 || true)
     if [[ -z $token ]]; then
-        echo "failed to generate a valid admin token" >&2
+        echo "failed to generate a valid Superadmin Token" >&2
         exit 1
     fi
-    printf '%s\n' "$token" > "$config_dir/admin-token"
-    chmod 0600 "$config_dir/admin-token"
-    echo "generated $config_dir/admin-token"
+    printf '%s\n' "$token" > "$config_dir/superadmin-token"
+    chmod 0600 "$config_dir/superadmin-token"
+    echo "generated $config_dir/superadmin-token"
 fi
 
 # Set ownership from inside the image so rootless / UID-remapped Docker works.
@@ -40,4 +40,4 @@ docker compose run --rm --user root --cap-add CHOWN --cap-add DAC_READ_SEARCH \
 echo
 echo "Next steps:"
 echo "  docker compose up -d --build"
-echo "  # deploy the host nginx reverse proxy, then register nodes in WebUI"
+echo "  # deploy the host nginx reverse proxy, then connect WebUI with the Superadmin Token"

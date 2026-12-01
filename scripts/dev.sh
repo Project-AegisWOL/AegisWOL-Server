@@ -17,17 +17,17 @@ esac
 
 if [ "$config_path" = config.yaml ] && [ ! -e config.yaml ]; then
     mkdir -p data
-    if [ ! -e data/admin-token ]; then
-        admin_token=$(.venv/bin/python -m aegiswol gen-admin-token)
-        (set -C; printf '%s\n' "$admin_token" > data/admin-token)
-        unset admin_token
+    if [ ! -e data/superadmin-token ]; then
+        superadmin_token=$(.venv/bin/python -m aegiswol gen-superadmin-token)
+        (set -C; printf '%s\n' "$superadmin_token" > data/superadmin-token)
+        unset superadmin_token
     fi
     (set -C; cat > config.yaml <<'EOF'
 server:
   data_dir: "./data"
   server_secret_file: "./data/server_secret"
-admin:
-  token_file: "./data/admin-token"
+superadmin:
+  token_file: "./data/superadmin-token"
 EOF
     )
 fi

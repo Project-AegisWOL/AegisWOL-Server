@@ -14,6 +14,6 @@ server:
   # Admin endpoints must be reached through the HTTPS reverse proxy.
   allow_insecure_plain_http_debug: false
 
-admin:
-  token_env: "AEGISWOL_ADMIN_TOKEN"
-  token_file: "/etc/aegiswol/admin-token"
+superadmin:
+  token_env: "AEGISWOL_SUPERADMIN_TOKEN"
+  token_file: "/etc/aegiswol/superadmin-token"

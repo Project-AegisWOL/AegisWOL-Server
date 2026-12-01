@@ -14,7 +14,7 @@ from fastapi import Request
 from ..audit import audit
 from ..config import MAX_CLIENTS, Clock, ClockError, ServerConfig
 from ..protocol import CapacityError, UsedTickets, issue_challenge, verify_challenge
-from ..storage import Repository, Row
+from ..storage import InvalidAdminToken, Repository, Row
 from .boundary import APIError
 
 METRIC_NAMES = (
@@ -82,6 +82,7 @@ class Poll:
 @dataclass
 class Node:
     key: bytes = field(repr=False)
+    registration_id: str
     event: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active: Poll | None = None
@@ -99,14 +100,13 @@ class Runtime:
         clients: Sequence[Row],
     ):
         self.settings = settings
-        self.token_digest = hashlib.sha256(token).digest()
-        self.admin_id = self.token_digest.hex()
+        self.superadmin_digest = hashlib.sha256(token).digest()
         self.secret = secret
         self.clock = clock
         self.repo = repo
         self.boot = secrets.token_bytes(16)
         self.dummy = secrets.token_bytes(32)
-        self.nodes = {row["id"]: Node(row["psk"]) for row in clients}
+        self.nodes = {row["id"]: Node(row["psk"], row["registration_id"]) for row in clients}
         self.trusted = [ip_network(value) for value in settings.trusted_proxies]
         self.tickets = UsedTickets(self.settings.used_jti_capacity)
         self.stop = asyncio.Event()
@@ -176,7 +176,9 @@ class Runtime:
                 pass
         return str(peer), secure
 
-    def admin(self, request: Request, ip: str, secure: bool) -> None:
+    async def authenticate_management(
+        self, request: Request, ip: str, secure: bool, *, superadmin: bool
+    ) -> None:
         if not secure and not self.settings.allow_insecure_plain_http_debug:
             audit("admin_https_rejected", ip=ip)
             raise APIError(403, "https_required")
@@ -185,12 +187,18 @@ class Runtime:
         entry = auth[0] if len(auth) == 1 else ""
         scheme, _, value = entry.partition(" ")
         candidate = value.encode("ascii") if 32 <= len(value) <= 512 and value.isascii() else b""
-        match = hmac.compare_digest(hashlib.sha256(candidate).digest(), self.token_digest)
-        if not match or scheme.lower() != "bearer":
-            self.metrics["admin_auth_failed"] += 1
-            audit("admin_auth_failed", ip=ip)
-            self.bad_admin_limit.check(ip)
-            raise APIError(401, "unauthorized")
+        digest = hashlib.sha256(candidate).digest()
+        root_match = hmac.compare_digest(digest, self.superadmin_digest)
+        if scheme.lower() != "bearer" or not candidate or root_match != superadmin:
+            raise InvalidAdminToken
+        if not superadmin:
+            request.state.admin = await self.repo.authenticate_admin(digest)
+
+    def reject_management(self, ip: str) -> None:
+        self.metrics["admin_auth_failed"] += 1
+        audit("admin_auth_failed", ip=ip)
+        self.bad_admin_limit.check(ip)
+        raise APIError(401, "unauthorized")
 
     def issue(self, cid: str, *, ip: str) -> str:
         token = issue_challenge(

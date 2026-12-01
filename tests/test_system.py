@@ -36,6 +36,7 @@ from tests.reference_client import ReferenceClient
 pytestmark = pytest.mark.system
 HOST = "127.0.0.1"
 ADMIN = "/api/v1/admin"
+SUPERADMIN = "/api/v1/superadmin"
 CLIENT = "/api/v1/client"
 NGINX_TEMPLATE = Path(__file__).resolve().parents[1] / "deploy" / "nginx" / "aegiswol.conf"
 TEST_MAC = "02:ab:cd:ef:12:34"
@@ -92,12 +93,13 @@ class Relay:
     port: int
     keys: dict[str, bytes]
     token: str
+    root_token: str
     process: subprocess.Popen[bytes]
     env: dict[str, str]
     log: Path
 
-    def admin_headers(self, *, forwarded: bool = True) -> dict[str, str]:
-        headers = {"Authorization": "Bearer " + self.token}
+    def admin_headers(self, *, forwarded: bool = True, superadmin: bool = False) -> dict[str, str]:
+        headers = {"Authorization": "Bearer " + (self.root_token if superadmin else self.token)}
         if forwarded:
             headers["X-Forwarded-Proto"] = "https"
         return headers
@@ -115,7 +117,7 @@ def relay_factory() -> RelayFactory:
             directory = Path(tmp)
             port = available_port()
             origin = f"http://{HOST}:{port}"
-            token = secrets.token_hex(32)
+            root_token = secrets.token_hex(32)
             config = directory / "config.yaml"
             config.write_text(
                 yaml.safe_dump(
@@ -136,7 +138,7 @@ def relay_factory() -> RelayFactory:
             env = {
                 **os.environ,
                 "AEGISWOL_CONFIG_PATH": str(config),
-                "AEGISWOL_ADMIN_TOKEN": token,
+                "AEGISWOL_SUPERADMIN_TOKEN": root_token,
                 "WEB_CONCURRENCY": "1",
             }
             env.pop("AEGISWOL_SERVER_SECRET_FILE", None)
@@ -147,9 +149,9 @@ def relay_factory() -> RelayFactory:
                     for index in range(nodes):
                         cid = f"router-{index:03}"
                         response = admin.post(
-                            f"{ADMIN}/clients",
+                            f"{SUPERADMIN}/clients",
                             headers={
-                                "Authorization": f"Bearer {token}",
+                                "Authorization": f"Bearer {root_token}",
                                 "X-Forwarded-Proto": "https",
                                 "X-Forwarded-For": f"192.0.2.{index // 50 + 1}",
                             },
@@ -157,7 +159,17 @@ def relay_factory() -> RelayFactory:
                         )
                         assert response.status_code == 201, response.text
                         keys[cid] = unb64(response.json()["psk"], 32)
-                yield Relay(origin, port, keys, token, process, env, log)
+                    issued = admin.post(
+                        f"{SUPERADMIN}/admin-tokens",
+                        headers={
+                            "Authorization": f"Bearer {root_token}",
+                            "X-Forwarded-Proto": "https",
+                        },
+                        json={"name": "System test", "client_ids": list(keys)},
+                    )
+                    assert issued.status_code == 201, issued.text
+                    token = issued.json()["token"]
+                yield Relay(origin, port, keys, token, root_token, process, env, log)
 
     return run
 
@@ -210,7 +222,7 @@ async def in_progress(
     *,
     waiting: bool = False,
 ) -> bool:
-    result = await http.get(f"{ADMIN}/clients", headers=relay.admin_headers())
+    result = await http.get(f"{SUPERADMIN}/clients", headers=relay.admin_headers(superadmin=True))
     assert result.status_code == 200, result.text
     payload = result.json()
     if waiting and payload["metrics"]["polls_waiting"] != len(expected):
@@ -404,6 +416,15 @@ async def test_nginx_rejects_plaintext_admin_and_serves_real_tls(
             rejected = await http.get(f"{ADMIN}/clients", headers={"X-Forwarded-Proto": "https"})
             assert rejected.status_code in (403, 404)
             assert "location" not in rejected.headers
+            rejected_root = await http.get(
+                f"{SUPERADMIN}/clients", headers={"X-Forwarded-Proto": "https"}
+            )
+            assert rejected_root.status_code in (403, 404)
+            root_view = await https.get(
+                f"{SUPERADMIN}/clients",
+                headers=relay.admin_headers(forwarded=False, superadmin=True),
+            )
+            assert root_view.status_code == 200 and "metrics" in root_view.json()
             assert (await https.get("/openapi.json")).status_code == 404
             assert (await https.get("/docs")).status_code == 404
             for origin in (http, https):

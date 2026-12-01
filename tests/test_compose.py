@@ -35,7 +35,7 @@ def test_dotenv_example_lists_every_supported_variable() -> None:
         "AEGISWOL_SERVER_PORT",
         "AEGISWOL_CONFIG_PATH",
         "AEGISWOL_SERVER_SECRET_FILE",
-        "AEGISWOL_ADMIN_TOKEN",
+        "AEGISWOL_SUPERADMIN_TOKEN",
         "WEB_CONCURRENCY",
     ):
         assert f"# {name}=" in example

@@ -14,15 +14,15 @@ import yaml
 
 import aegiswol.config as config_module
 from aegiswol.config import (
-    AdminConfig,
     Clock,
     ClockError,
     ConfigError,
-    admin_token,
+    SuperadminConfig,
     load_config,
     prepare_data_dir,
     reserved_psks,
     server_secret,
+    superadmin_token,
 )
 from aegiswol.protocol import b64, unb64
 
@@ -48,7 +48,7 @@ def private_file(path: Path, payload: bytes) -> Path:
         {"server": {"allow_insecure_plain_http_debug": "true"}},
         {"server": {"allow_insecure_plain_http_debug": 1}},
         {"clients": []},
-        {"admin": {"token": "not-allowed-inline"}},
+        {"superadmin": {"token": "not-allowed-inline"}},
     ],
 )
 def test_invalid_config_fails_closed(tmp_path, config):
@@ -88,26 +88,26 @@ def test_secret_and_token_environment_overrides_and_separation(tmp_path, monkeyp
     secret_file = tmp_path / "permanent.key"
     monkeypatch.setenv("WEB_CONCURRENCY", "1")
     monkeypatch.setenv("AEGISWOL_SERVER_SECRET_FILE", str(secret_file))
-    monkeypatch.delenv("AEGISWOL_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("AEGISWOL_SUPERADMIN_TOKEN", raising=False)
     config = load_config(path)
     assert config.server.server_secret_file == str(secret_file)
     first = server_secret(secret_file)
     assert len(first) == 32
     assert server_secret(secret_file) == first
     assert secret_file.stat().st_mode & 0o777 == 0o600
-    credentials = AdminConfig(token_file=str(token_file), token_env="CUSTOM_TEST_TOKEN")
+    credentials = SuperadminConfig(token_file=str(token_file), token_env="CUSTOM_TEST_TOKEN")
     monkeypatch.delenv("CUSTOM_TEST_TOKEN", raising=False)
-    assert admin_token(credentials) == b"i" * 64
+    assert superadmin_token(credentials) == b"i" * 64
     monkeypatch.setenv("CUSTOM_TEST_TOKEN", "j" * 64)
-    assert admin_token(credentials) == b"j" * 64
-    monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", "k" * 64)
-    assert admin_token(credentials) == b"k" * 64
-    assert first in reserved_psks(admin_token(credentials), first)
+    assert superadmin_token(credentials) == b"j" * 64
+    monkeypatch.setenv("AEGISWOL_SUPERADMIN_TOKEN", "k" * 64)
+    assert superadmin_token(credentials) == b"k" * 64
+    assert first in reserved_psks(superadmin_token(credentials), first)
     with pytest.raises(ConfigError, match="independent"):
         reserved_psks(first.hex().encode(), first)
-    monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", "short")
+    monkeypatch.setenv("AEGISWOL_SUPERADMIN_TOKEN", "short")
     with pytest.raises(ConfigError, match="32–512"):
-        admin_token(credentials)
+        superadmin_token(credentials)
 
 
 def test_transient_system_directory_must_not_contain_database():
@@ -184,13 +184,13 @@ def test_credential_parent_directory_must_not_be_writable(tmp_path, monkeypatch)
     loose.mkdir()
     loose.chmod(0o777)
     secret = private_file(loose / "server_secret", b"k" * 32)
-    token = private_file(loose / "admin-token", b"t" * 64)
-    monkeypatch.delenv("AEGISWOL_ADMIN_TOKEN", raising=False)
+    token = private_file(loose / "superadmin-token", b"t" * 64)
+    monkeypatch.delenv("AEGISWOL_SUPERADMIN_TOKEN", raising=False)
     monkeypatch.delenv("CUSTOM_TEST_TOKEN", raising=False)
     with pytest.raises(ConfigError, match="group/world writable"):
         server_secret(secret)
     with pytest.raises(ConfigError, match="group/world writable"):
-        admin_token(AdminConfig(token_file=str(token), token_env="CUSTOM_TEST_TOKEN"))
+        superadmin_token(SuperadminConfig(token_file=str(token), token_env="CUSTOM_TEST_TOKEN"))
 
 
 def test_cli_key_generation_and_single_registration(tmp_path, monkeypatch):
@@ -206,9 +206,9 @@ def test_cli_key_generation_and_single_registration(tmp_path, monkeypatch):
 
     key = cli("keygen")
     assert key.returncode == 0 and len(unb64(key.stdout.strip(), 32)) == 32
-    token = cli("gen-admin-token")
+    token = cli("gen-superadmin-token")
     assert token.returncode == 0 and re.fullmatch(r"[0-9a-f]{64}", token.stdout.strip())
-    monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", token.stdout.strip())
+    monkeypatch.setenv("AEGISWOL_SUPERADMIN_TOKEN", token.stdout.strip())
     with tempfile.TemporaryDirectory(prefix=".aegiswol-cli-", dir=Path.cwd()) as directory:
         path = Path(directory)
         config = yaml.safe_dump(
@@ -230,7 +230,7 @@ def test_cli_key_generation_and_single_registration(tmp_path, monkeypatch):
         assert blocked.returncode != 0 and "another instance" in blocked.stderr
         assert config_path.read_bytes() == config
         assert cli("check-config").returncode == 0
-        monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", psk.hex())
+        monkeypatch.setenv("AEGISWOL_SUPERADMIN_TOKEN", psk.hex())
         checked = cli("check-config")
         assert checked.returncode != 0 and "must be independent" in checked.stderr
 

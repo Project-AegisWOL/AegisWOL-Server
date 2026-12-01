@@ -1,23 +1,36 @@
+import hashlib
 import re
+import secrets
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Request
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from starlette.responses import Response
 
 from ..audit import audit
-from ..protocol import ADMIN_LIMIT, ProtocolError, b64, client_id, task_id
-from ..storage import ClientAlreadyExists, ClientCreate, ClientHasActiveTasks, Row, Wake
-from .boundary import ADMIN, APIError, iso, read_json_body, response
+from ..config import MAX_CLIENTS
+from ..protocol import ADMIN_LIMIT, ClientID, ProtocolError, StrictModel, b64, client_id, task_id
+from ..storage import (
+    AdminCredential,
+    ClientAlreadyExists,
+    ClientCreate,
+    ClientHasActiveTasks,
+    Row,
+    Wake,
+)
+from .boundary import ADMIN, SUPERADMIN, APIError, iso, read_json_body, response
 from .runtime import Node, Runtime
 
+# Each grant can carry a 64-character ID and an ETag beside the ID list.
+ADMIN_GRANT_LIMIT = MAX_CLIENTS * 176 + ADMIN_LIMIT
 IDEMPOTENCY = re.compile(r"[A-Za-z0-9._:-]{16,128}", re.ASCII)
 CLIENT_ETAG = re.compile(r'"[0-9a-f]{32}"', re.ASCII)
 TASK_STATUSES = frozenset({"PENDING", "DISPATCHED", "ACKED", "EXPIRED"})
 TASK_LIST_PARAMS = frozenset({"client_id", "status", "limit", "cursor"})
 
 router = APIRouter(prefix=ADMIN)
+superadmin_router = APIRouter(prefix=SUPERADMIN)
 
 
 @dataclass(frozen=True)
@@ -89,13 +102,19 @@ def task_view(runtime: Runtime, row: Row, presence: Row | None, now: float) -> d
             )
         }
     )
-    data["client_online"] = runtime.online(row["client_id"], presence, wall=now)
+    node = runtime.nodes.get(row["client_id"])
+    data["client_online"] = (
+        node is not None
+        and node.registration_id == row["registration_id"]
+        and runtime.online(row["client_id"], presence, wall=now)
+    )
     return data
 
 
 @router.post("/wake")
 async def wake(request: Request) -> Response:
     runtime: Runtime = request.app.state.runtime
+    admin: AdminCredential = request.state.admin
     keys = request.headers.getlist("idempotency-key")
     if len(keys) != 1 or not IDEMPOTENCY.fullmatch(keys[0]):
         raise APIError(400, "invalid_request")
@@ -132,18 +151,14 @@ async def wake(request: Request) -> Response:
             ttl_seconds=intent.ttl_seconds,
             replayed=replayed,
             ip=request.state.source_ip,
-            admin_id=runtime.admin_id[:16],
+            admin_id=admin.id,
         )
 
     row, replayed = await runtime.repo.create(
-        intent, runtime.admin_id, keys[0], notify, check_client=check_client
+        intent, admin, keys[0], notify, check_client=check_client
     )
     headers = {"Idempotency-Replayed": "true"} if replayed else {}
-    entry = (
-        None
-        if runtime.online(intent.client_id)
-        else await runtime.repo.get_presence(intent.client_id)
-    )
+    entry = await runtime.repo.get_presence(intent.client_id, row["registration_id"])
     return response(task_view(runtime, row, entry, runtime.clock.now()), 202, **headers)
 
 
@@ -153,6 +168,7 @@ async def list_tasks(request: Request) -> Response:
     query = parse_task_list_query(request)
     try:
         items, next_cursor, presence, wall = await runtime.repo.list_tasks(
+            request.state.admin,
             client_id=query.client_id,
             status=query.status,
             limit=query.limit,
@@ -179,7 +195,7 @@ async def query_task(request: Request, identifier: str) -> Response:
         task_id(identifier)
     except ProtocolError:
         raise APIError(404, "task_not_found") from None
-    row, entry, wall = await runtime.repo.get_with_presence(identifier)
+    row, entry, wall = await runtime.repo.get_with_presence(identifier, request.state.admin)
     if row is None:
         raise APIError(404, "task_not_found")
     audit("admin_task_query", task_id=identifier, ip=request.state.source_ip)
@@ -188,9 +204,18 @@ async def query_task(request: Request, identifier: str) -> Response:
 
 @router.get("/clients")
 async def clients(request: Request) -> Response:
+    return await client_list(request, request.state.admin)
+
+
+@superadmin_router.get("/clients")
+async def superadmin_clients(request: Request) -> Response:
+    return await client_list(request, None)
+
+
+async def client_list(request: Request, admin: AdminCredential | None) -> Response:
     runtime: Runtime = request.app.state.runtime
-    rows, wall = await runtime.repo.clients()
-    audit("admin_clients_list", ip=request.state.source_ip)
+    rows, wall = await runtime.repo.clients(admin)
+    audit("admin_clients_list" if admin else "superadmin_clients_list", ip=request.state.source_ip)
     entries = []
     for row in rows:
         cid = row["id"]
@@ -210,18 +235,16 @@ async def clients(request: Request) -> Response:
                 "pending_task_count": row["pending_task_count"],
             }
         )
-    waiting = sum(
-        node.active is not None and node.active.waiting for node in runtime.nodes.values()
-    )
-    return response(
-        {
-            "clients": entries,
-            "metrics": {**runtime.metrics, "polls_waiting": waiting},
-        }
-    )
+    data: dict[str, Any] = {"clients": entries}
+    if admin is None:
+        waiting = sum(
+            node.active is not None and node.active.waiting for node in runtime.nodes.values()
+        )
+        data["metrics"] = {**runtime.metrics, "polls_waiting": waiting}
+    return response(data)
 
 
-@router.post("/clients")
+@superadmin_router.post("/clients")
 async def create_client(request: Request) -> Response:
     runtime: Runtime = request.app.state.runtime
     try:
@@ -230,13 +253,12 @@ async def create_client(request: Request) -> Response:
     except (ValidationError, ProtocolError):
         raise APIError(400, "invalid_request") from None
 
-    def registered(key: bytes) -> None:
-        runtime.nodes[client.client_id] = Node(key)
+    def registered(key: bytes, registration_id: str) -> None:
+        runtime.nodes[client.client_id] = Node(key, registration_id)
         audit(
-            "admin_client_created",
+            "superadmin_client_created",
             client_id=client.client_id,
             ip=request.state.source_ip,
-            admin_id=runtime.admin_id[:16],
         )
 
     try:
@@ -252,7 +274,7 @@ async def create_client(request: Request) -> Response:
     )
 
 
-@router.delete("/clients/{identifier}")
+@superadmin_router.delete("/clients/{identifier}")
 async def delete_client(request: Request, identifier: str) -> Response:
     runtime: Runtime = request.app.state.runtime
     try:
@@ -271,10 +293,9 @@ async def delete_client(request: Request, identifier: str) -> Response:
     def removed(_: None) -> None:
         runtime.remove_node(cid)
         audit(
-            "admin_client_deleted",
+            "superadmin_client_deleted",
             client_id=cid,
             ip=request.state.source_ip,
-            admin_id=runtime.admin_id[:16],
         )
 
     async with node.lock:
@@ -285,4 +306,111 @@ async def delete_client(request: Request, identifier: str) -> Response:
         if tags[0] != runtime.client_etag(cid, node.key):
             raise APIError(412, "client_changed")
         await runtime.repo.delete_client(cid, removed)
+    return Response(status_code=204)
+
+
+class AdminGrant(StrictModel):
+    client_ids: Annotated[list[ClientID], Field(max_length=MAX_CLIENTS)]
+    client_etags: Annotated[dict[ClientID, str], Field(max_length=MAX_CLIENTS)] | None = None
+
+
+class AdminTokenCreate(AdminGrant):
+    name: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+def unique_grants(grant: AdminGrant) -> list[str]:
+    if len(grant.client_ids) != len(set(grant.client_ids)):
+        raise APIError(400, "invalid_request")
+    return sorted(grant.client_ids)
+
+
+def expected_registrations(runtime: Runtime, grant: AdminGrant) -> dict[str, str] | None:
+    if grant.client_etags is None:
+        return None
+    if grant.client_etags.keys() != set(grant.client_ids) or any(
+        not CLIENT_ETAG.fullmatch(tag) for tag in grant.client_etags.values()
+    ):
+        raise APIError(400, "invalid_request")
+    expected = {}
+    for cid, tag in grant.client_etags.items():
+        node = runtime.nodes.get(cid)
+        if node is None or runtime.client_etag(cid, node.key) != tag:
+            raise APIError(412, "client_changed")
+        expected[cid] = node.registration_id
+    return expected
+
+
+def new_admin_token() -> tuple[str, bytes]:
+    token = f"aw-admin-{secrets.token_hex(32)}"
+    return token, hashlib.sha256(token.encode("ascii")).digest()
+
+
+@superadmin_router.get("/admin-tokens")
+async def admin_tokens(request: Request) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    return response({"admin_tokens": await runtime.repo.list_admin_tokens()})
+
+
+@superadmin_router.post("/admin-tokens")
+async def create_admin_token(request: Request) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    try:
+        data = await read_json_body(
+            request, ADMIN_GRANT_LIMIT, runtime.settings.body_timeout_seconds
+        )
+        model = AdminTokenCreate.model_validate(data)
+    except (ValidationError, ProtocolError):
+        raise APIError(400, "invalid_request") from None
+    name = model.name.strip()
+    if not name:
+        raise APIError(400, "invalid_request")
+    client_ids = unique_grants(model)
+    token, digest = new_admin_token()
+    identifier = await runtime.repo.create_admin_token(
+        name, client_ids, digest, expected_registrations(runtime, model)
+    )
+    audit("admin_token_created", admin_id=identifier, ip=request.state.source_ip)
+    return response({"id": identifier, "name": name, "client_ids": client_ids, "token": token}, 201)
+
+
+@superadmin_router.put("/admin-tokens/{identifier}/clients")
+async def set_admin_grants(request: Request, identifier: str) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    try:
+        identifier = task_id(identifier)
+        data = await read_json_body(
+            request, ADMIN_GRANT_LIMIT, runtime.settings.body_timeout_seconds
+        )
+        grant = AdminGrant.model_validate(data)
+    except (ValidationError, ProtocolError):
+        raise APIError(400, "invalid_request") from None
+    await runtime.repo.set_admin_grants(
+        identifier, unique_grants(grant), expected_registrations(runtime, grant)
+    )
+    audit("admin_token_grants_updated", admin_id=identifier, ip=request.state.source_ip)
+    return Response(status_code=204)
+
+
+@superadmin_router.post("/admin-tokens/{identifier}/rotate")
+async def rotate_admin_token(request: Request, identifier: str) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    try:
+        identifier = task_id(identifier)
+    except ProtocolError:
+        raise APIError(404, "admin_token_not_found") from None
+    token, digest = new_admin_token()
+    await runtime.repo.rotate_admin_token(identifier, digest)
+    audit("admin_token_rotated", admin_id=identifier, ip=request.state.source_ip)
+    return response({"id": identifier, "token": token})
+
+
+@superadmin_router.delete("/admin-tokens/{identifier}")
+async def revoke_admin_token(request: Request, identifier: str) -> Response:
+    runtime: Runtime = request.app.state.runtime
+    try:
+        identifier = task_id(identifier)
+    except ProtocolError:
+        raise APIError(404, "admin_token_not_found") from None
+    await runtime.repo.revoke_admin_token(identifier)
+    audit("admin_token_revoked", admin_id=identifier, ip=request.state.source_ip)
     return Response(status_code=204)

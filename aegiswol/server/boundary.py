@@ -17,13 +17,20 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from ..audit import audit, logger, request_id
 from ..config import ClockError
 from ..protocol import AuthError, CapacityError, ProtocolError, parse_json
-from ..storage import ConflictError
+from ..storage import (
+    AdminTokenNotFound,
+    ClientChanged,
+    ClientNotFound,
+    ConflictError,
+    InvalidAdminToken,
+)
 
 if TYPE_CHECKING:
     from .runtime import Runtime
 
 CLIENT = "/api/v1/client"
 ADMIN = "/api/v1/admin"
+SUPERADMIN = "/api/v1/superadmin"
 KNOWN_ROUTES = frozenset(
     {
         f"{CLIENT}/challenge",
@@ -32,6 +39,8 @@ KNOWN_ROUTES = frozenset(
         f"{ADMIN}/wake",
         f"{ADMIN}/tasks",
         f"{ADMIN}/clients",
+        f"{SUPERADMIN}/clients",
+        f"{SUPERADMIN}/admin-tokens",
         "/readyz",
         "/healthz",
     }
@@ -49,6 +58,7 @@ ErrorCode = Literal[
     "client_etag_required",
     "client_changed",
     "task_not_found",
+    "admin_token_not_found",
     "not_found",
     "method_not_allowed",
     "idempotency_conflict",
@@ -72,6 +82,7 @@ ERRORS: dict[ErrorCode, str] = {
     "client_etag_required": "send the client's etag in If-Match",
     "client_changed": "client registration has changed",
     "task_not_found": "task not found",
+    "admin_token_not_found": "Admin Token not found",
     "not_found": "not found",
     "method_not_allowed": "method not allowed",
     "idempotency_conflict": "idempotency key conflicts with an existing request",
@@ -155,8 +166,10 @@ def classify_route(path: str) -> str:
         return path
     if path.startswith(f"{ADMIN}/tasks/"):
         return f"{ADMIN}/tasks/{{task_id}}"
-    if path.startswith(f"{ADMIN}/clients/"):
-        return f"{ADMIN}/clients/{{client_id}}"
+    if path.startswith(f"{SUPERADMIN}/clients/"):
+        return f"{SUPERADMIN}/clients/{{client_id}}"
+    if path.startswith(f"{SUPERADMIN}/admin-tokens/"):
+        return f"{SUPERADMIN}/admin-tokens/{{token_id}}"
     return "other"
 
 
@@ -203,15 +216,19 @@ class Boundary:
             req = Request(scope)
             ip, secure = runtime.network(req)
             req.state.source_ip = ip
-            if path == ADMIN or path.startswith(ADMIN + "/"):
-                runtime.admin(req, ip, secure)
-                if req.scope["query_string"] and not (
-                    path == f"{ADMIN}/tasks" and scope.get("method") == "GET"
-                ):
-                    raise APIError(400, "invalid_request")
-                if runtime.stop.is_set():
-                    raise APIError(503, "shutting_down", retry=1)
-            await self.app(scope, receive, guarded_send)
+            superadmin = path == SUPERADMIN or path.startswith(SUPERADMIN + "/")
+            try:
+                if superadmin or path == ADMIN or path.startswith(ADMIN + "/"):
+                    await runtime.authenticate_management(req, ip, secure, superadmin=superadmin)
+                    if req.scope["query_string"] and not (
+                        path == f"{ADMIN}/tasks" and scope.get("method") == "GET"
+                    ):
+                        raise APIError(400, "invalid_request")
+                    if runtime.stop.is_set():
+                        raise APIError(503, "shutting_down", retry=1)
+                await self.app(scope, receive, guarded_send)
+            except InvalidAdminToken:
+                runtime.reject_management(ip)
 
         try:
             runtime = self.owner.state.runtime
@@ -233,6 +250,12 @@ class Boundary:
                 error = APIError(401, "unauthorized")
             except (ValidationError, ProtocolError):
                 error = APIError(400, "invalid_body")
+            except AdminTokenNotFound:
+                error = APIError(404, "admin_token_not_found")
+            except ClientChanged:
+                error = APIError(412, "client_changed")
+            except ClientNotFound:
+                error = APIError(404, "client_not_found")
             except ConflictError:
                 error = APIError(409, "idempotency_conflict")
             except CapacityError as exc:

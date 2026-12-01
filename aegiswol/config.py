@@ -96,14 +96,14 @@ class ServerConfig(StrictModel):
         return self
 
 
-class AdminConfig(StrictModel):
-    token_env: str = "AEGISWOL_ADMIN_TOKEN"
+class SuperadminConfig(StrictModel):
+    token_env: str = "AEGISWOL_SUPERADMIN_TOKEN"
     token_file: str | None = None
 
 
 class Config(StrictModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
-    admin: AdminConfig = Field(default_factory=AdminConfig)
+    superadmin: SuperadminConfig = Field(default_factory=SuperadminConfig)
 
 
 def config_path() -> Path:
@@ -183,15 +183,15 @@ def load_config(path: Path) -> Config:
         raise ConfigError("invalid YAML configuration") from None
 
 
-def admin_token(config: AdminConfig) -> bytes:
-    env = os.environ.get("AEGISWOL_ADMIN_TOKEN", os.environ.get(config.token_env))
+def superadmin_token(config: SuperadminConfig) -> bytes:
+    env = os.environ.get("AEGISWOL_SUPERADMIN_TOKEN", os.environ.get(config.token_env))
     token = env.encode("utf-8") if env is not None else b""
     if env is None and config.token_file:
         path = Path(config.token_file)
         private_directory(path.parent)
         token = private_read(path, 4096).rstrip(b"\r\n")
     if not 32 <= len(token) <= 512 or not all(33 <= character < 127 for character in token):
-        raise ConfigError("Admin Token must contain 32–512 visible ASCII characters")
+        raise ConfigError("Superadmin Token must contain 32–512 visible ASCII characters")
     return token
 
 

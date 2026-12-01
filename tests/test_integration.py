@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import sqlite3
@@ -49,6 +50,10 @@ ADMIN_TOKEN = "fedcba9876543210" * 4
 ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
 CLIENT_PATH = "/api/v1/client"
 ADMIN_PATH = "/api/v1/admin"
+SUPERADMIN_PATH = "/api/v1/superadmin"
+SUPERADMIN_TOKEN = "0123456789abcdef" * 4
+SUPERADMIN_HEADERS = {"Authorization": f"Bearer {SUPERADMIN_TOKEN}"}
+ADMIN_ID = "7b2af21b-7996-44ad-b916-637cf1929dc5"
 ROUTER = "router-a"
 OTHER = "router-b"
 KEY = bytes(range(32))
@@ -61,6 +66,7 @@ class Harness:
     app: FastAPI
     device: httpx.AsyncClient
     admin: httpx.AsyncClient
+    superadmin: httpx.AsyncClient
 
     @property
     def runtime(self) -> Runtime:
@@ -93,6 +99,13 @@ class Harness:
         assert result.status_code == 200
         return result.json()
 
+    async def grant_clients(self, *client_ids: str) -> None:
+        result = await self.superadmin.put(
+            f"{SUPERADMIN_PATH}/admin-tokens/{ADMIN_ID}/clients",
+            json={"client_ids": list(client_ids)},
+        )
+        assert result.status_code == 204, result.text
+
     async def clients(self) -> dict[str, dict[str, Any]]:
         result = await self.admin.get(f"{ADMIN_PATH}/clients")
         assert result.status_code == 200
@@ -106,22 +119,34 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     config_file = tmp_path / "config.yaml"
     data = tmp_path / "db"
     data.mkdir(mode=0o700)
-    monkeypatch.setenv("AEGISWOL_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("AEGISWOL_SUPERADMIN_TOKEN", SUPERADMIN_TOKEN)
     monkeypatch.setenv("WEB_CONCURRENCY", "1")
     monkeypatch.delenv("AEGISWOL_SERVER_SECRET_FILE", raising=False)
     monkeypatch.setattr(server_module, "prepare_data_dir", lambda value: Path(value))
 
     @asynccontextmanager
-    async def initialized(**settings: Any) -> AsyncIterator[Harness]:
+    async def initialized(*, empty: bool = False, **settings: Any) -> AsyncIterator[Harness]:
         db_path = data / "aegiswol.sqlite3"
-        if not db_path.exists():
+        if not db_path.exists() and not empty:
             with closing(sqlite3.connect(db_path)) as db:
                 db.executescript(
                     files("aegiswol").joinpath("schema.sql").read_text(encoding="utf-8")
                 )
+                registrations = [
+                    (ROUTER, str(uuid4()), "Test router", KEY),
+                    (OTHER, str(uuid4()), "", OTHER_KEY),
+                ]
                 db.executemany(
-                    "INSERT INTO clients (id,description,psk) VALUES (?,?,?)",
-                    [(ROUTER, "Test router", KEY), (OTHER, "", OTHER_KEY)],
+                    "INSERT INTO clients (id,registration_id,description,psk) VALUES (?,?,?,?)",
+                    registrations,
+                )
+                db.execute(
+                    "INSERT INTO admin_tokens (id,name,digest) VALUES (?,?,?)",
+                    (ADMIN_ID, "Test Admin", hashlib.sha256(ADMIN_TOKEN.encode("ascii")).digest()),
+                )
+                db.executemany(
+                    "INSERT INTO admin_token_clients (admin_token_id,registration_id) VALUES (?,?)",
+                    [(ADMIN_ID, registration[1]) for registration in registrations],
                 )
                 db.commit()
             db_path.chmod(0o600)
@@ -155,8 +180,13 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 transport=httpx.ASGITransport(app=app, client=("203.0.113.31", 40002)),
                 headers=ADMIN_HEADERS,
             ) as admin,
+            httpx.AsyncClient(
+                base_url="https://admin.test",
+                transport=httpx.ASGITransport(app=app, client=("203.0.113.32", 40003)),
+                headers=SUPERADMIN_HEADERS,
+            ) as superadmin,
         ):
-            yield Harness(app, device, admin)
+            yield Harness(app, device, admin, superadmin)
 
     return initialized
 
@@ -1261,7 +1291,7 @@ async def test_server_rejects_old_database_without_changing_its_schema(launch, t
 
 async def test_admin_registry_persists_changes(launch, wall_clock, caplog):
     caplog.set_level(logging.INFO, logger="aegiswol")
-    url = f"{ADMIN_PATH}/clients"
+    url = f"{SUPERADMIN_PATH}/clients"
     new = {"client_id": "new-router", "description": "网关"}
     async with launch() as env:
         await operation(env, await env.ticket(), "report")
@@ -1271,13 +1301,15 @@ async def test_admin_registry_persists_changes(launch, wall_clock, caplog):
 
         error(await env.device.post(url, json=new, headers=ADMIN_HEADERS), 403, "https_required")
         error(
-            await env.admin.delete(f"{url}/{ROUTER}", headers={"Authorization": ""}),
+            await env.superadmin.delete(f"{url}/{ROUTER}", headers={"Authorization": ""}),
             401,
             "unauthorized",
         )
-        error(await env.admin.post(url, json={**new, "psk": b64(KEY)}), 400, "invalid_request")
+        error(await env.superadmin.post(url, json={**new, "psk": b64(KEY)}), 400, "invalid_request")
         first, second = sorted(
-            await asyncio.gather(env.admin.post(url, json=new), env.admin.post(url, json=new)),
+            await asyncio.gather(
+                env.superadmin.post(url, json=new), env.superadmin.post(url, json=new)
+            ),
             key=lambda result: result.status_code,
         )
         assert first.status_code == 201
@@ -1286,6 +1318,8 @@ async def test_admin_registry_persists_changes(launch, wall_clock, caplog):
         key = unb64(psk, 32)
         assert first.json() == {**new, "psk": psk}
         error(second, 409, "client_already_exists")
+        assert new["client_id"] not in await env.clients()
+        await env.grant_clients(ROUTER, OTHER, new["client_id"])
         assert "psk" not in (await env.clients())[new["client_id"]]
 
         queued = await env.wake(client_id=new["client_id"])
@@ -1304,16 +1338,22 @@ async def test_admin_registry_persists_changes(launch, wall_clock, caplog):
         assert (await env.task(queued["task_id"]))["status"] == "ACKED"
 
         old_tag = {"If-Match": clients[ROUTER]["etag"]}
-        error(await env.admin.delete(f"{url}/{ROUTER}"), 428, "client_etag_required")
+        error(await env.superadmin.delete(f"{url}/{ROUTER}"), 428, "client_etag_required")
         error(
-            await env.admin.delete(f"{url}/{ROUTER}", headers={"If-Match": "*"}),
+            await env.superadmin.delete(f"{url}/{ROUTER}", headers={"If-Match": "*"}),
             400,
             "invalid_request",
         )
-        assert (await env.admin.delete(f"{url}/{ROUTER}", headers=old_tag)).status_code == 204
-        error(await env.admin.delete(f"{url}/{ROUTER}", headers=old_tag), 404, "client_not_found")
-        error(await env.admin.post(url, json={"client_id": ROUTER}), 409, "client_has_active_tasks")
-        assert (await env.task(task_id))["status"] == "PENDING"
+        assert (await env.superadmin.delete(f"{url}/{ROUTER}", headers=old_tag)).status_code == 204
+        error(
+            await env.superadmin.delete(f"{url}/{ROUTER}", headers=old_tag), 404, "client_not_found"
+        )
+        error(
+            await env.superadmin.post(url, json={"client_id": ROUTER}),
+            409,
+            "client_has_active_tasks",
+        )
+        error(await env.admin.get(f"{ADMIN_PATH}/tasks/{task_id}"), 404, "task_not_found")
         assert (await env.runtime.repo.get_presence(ROUTER)) is None
         old_envelope, _ = pack(await env.ticket(ROUTER))
         error(await env.device.post(f"{CLIENT_PATH}/poll", json=old_envelope), 401, "unauthorized")
@@ -1328,17 +1368,21 @@ async def test_admin_registry_persists_changes(launch, wall_clock, caplog):
             env, await env.ticket(new["client_id"]), "report", cid=new["client_id"], key=key
         )
         wall_clock(6)
-        assert (await env.task(task_id))["status"] == "EXPIRED"
-        recreated = await env.admin.post(url, json={"client_id": ROUTER})
+        recreated = await env.superadmin.post(url, json={"client_id": ROUTER})
         assert recreated.status_code == 201 and recreated.json()["psk"] != b64(KEY)
-        error(await env.admin.delete(f"{url}/{ROUTER}", headers=old_tag), 412, "client_changed")
+        error(
+            await env.superadmin.delete(f"{url}/{ROUTER}", headers=old_tag), 412, "client_changed"
+        )
+        assert ROUTER not in await env.clients()
+        await env.grant_clients(ROUTER, OTHER, new["client_id"])
+        error(await env.admin.get(f"{ADMIN_PATH}/tasks/{task_id}"), 404, "task_not_found")
         current = (await env.clients())[ROUTER]
         assert current["last_seen_at"] is None and current["etag"] == recreated.headers["etag"]
 
 
 async def test_client_revocation_ends_long_poll_and_rejects_stale_wake(launch, monkeypatch):
     async with launch(poll_hold_seconds=2.0, max_polls=1) as env:
-        url = f"{ADMIN_PATH}/clients"
+        url = f"{SUPERADMIN_PATH}/clients"
         node = env.runtime.nodes[ROUTER]
         envelope, _ = pack(await env.ticket())
         submitting, resume = asyncio.Event(), asyncio.Event()
@@ -1361,15 +1405,18 @@ async def test_client_revocation_ends_long_poll_and_rejects_stale_wake(launch, m
             await asyncio.wait_for(submitting.wait(), 1)
             try:
                 tag = (await env.clients())[ROUTER]["etag"]
-                revoked = await env.admin.delete(f"{url}/{ROUTER}", headers={"If-Match": tag})
+                revoked = await env.superadmin.delete(f"{url}/{ROUTER}", headers={"If-Match": tag})
                 assert revoked.status_code == 204
                 error(await asyncio.wait_for(poll, 0.5), 401, "unauthorized")
                 assert env.runtime.poll_count == 0
                 assert ROUTER not in env.runtime.node_limit.history
-                assert (await env.admin.post(url, json={"client_id": ROUTER})).status_code == 201
+                assert (
+                    await env.superadmin.post(url, json={"client_id": ROUTER})
+                ).status_code == 201
             finally:
                 resume.set()
             error(await wake, 404, "client_not_found")
+        await env.grant_clients(ROUTER, OTHER)
         assert (await env.clients())[ROUTER]["pending_task_count"] == 0
 
 
@@ -1454,7 +1501,7 @@ async def test_sensitive_values_not_written_to_structured_logs(launch, caplog, m
             )
             error(await env.device.get(f"{ADMIN_PATH}/clients"), 403, "https_required")
 
-            async def fail_enterprise() -> None:
+            async def fail_enterprise(_admin) -> None:
                 raise RuntimeError(wrong)
 
             monkeypatch.setattr(env.runtime.repo, "clients", fail_enterprise)
@@ -1464,6 +1511,7 @@ async def test_sensitive_values_not_written_to_structured_logs(launch, caplog, m
             for sensitive in (
                 b64(KEY),
                 ADMIN_TOKEN,
+                SUPERADMIN_TOKEN,
                 wrong,
                 b64(env.runtime.secret),
                 env.runtime.secret.hex(),
@@ -1851,3 +1899,113 @@ async def test_uninitialized_app_returns_structured_unavailable():
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "unavailable"
     assert request_id.get() is None
+
+
+async def test_scoped_admin_token_lifecycle_from_empty_database(launch):
+    async with launch(empty=True) as env:
+        clients_url = f"{SUPERADMIN_PATH}/clients"
+        tokens_url = f"{SUPERADMIN_PATH}/admin-tokens"
+        assert (await env.superadmin.get(tokens_url)).json() == {"admin_tokens": []}
+        error(await env.admin.get(f"{ADMIN_PATH}/clients"), 401, "unauthorized")
+        error(await env.superadmin.get(f"{ADMIN_PATH}/clients"), 401, "unauthorized")
+        for cid in (ROUTER, OTHER):
+            assert (
+                await env.superadmin.post(clients_url, json={"client_id": cid})
+            ).status_code == 201
+
+        async def issue(name, cid):
+            result = await env.superadmin.post(tokens_url, json={"name": name, "client_ids": [cid]})
+            assert result.status_code == 201
+            assert result.headers["cache-control"] == "no-store"
+            return result.json()
+
+        home = await issue("Home", ROUTER)
+        lab = await issue("Lab", OTHER)
+        listed = await env.superadmin.get(tokens_url)
+        assert home["token"] not in listed.text and lab["token"] not in listed.text
+
+        env.admin.headers["Authorization"] = f"Bearer {home['token']}"
+        key = str(uuid4())
+        home_task = await env.wake(key=key)
+        env.admin.headers["Authorization"] = f"Bearer {lab['token']}"
+        assert set(await env.clients()) == {OTHER}
+        assert "metrics" not in (await env.admin.get(f"{ADMIN_PATH}/clients")).json()
+        error(await env.admin.get(clients_url), 401, "unauthorized")
+        error(await env.admin.post(f"{ADMIN_PATH}/clients"), 405, "method_not_allowed")
+        error(
+            await env.admin.get(f"{ADMIN_PATH}/tasks/{home_task['task_id']}"), 404, "task_not_found"
+        )
+        error(
+            await env.admin.post(
+                f"{ADMIN_PATH}/wake", headers={"Idempotency-Key": key}, json=TARGET
+            ),
+            404,
+            "client_not_found",
+        )
+        lab_task = await env.wake(key=key, client_id=OTHER)
+        page = await env.admin.get(f"{ADMIN_PATH}/tasks?limit=1")
+        assert [item["task_id"] for item in page.json()["tasks"]] == [lab_task["task_id"]]
+        assert page.json()["next_cursor"] is None
+
+        lab_url = f"{tokens_url}/{lab['id']}"
+        rotated = await env.superadmin.post(f"{lab_url}/rotate")
+        assert rotated.status_code == 200 and rotated.json()["id"] == lab["id"]
+        error(await env.admin.get(f"{ADMIN_PATH}/clients"), 401, "unauthorized")
+        env.admin.headers["Authorization"] = f"Bearer {rotated.json()['token']}"
+        assert (await env.wake(key=key, client_id=OTHER))["task_id"] == lab_task["task_id"]
+
+        changed = await env.superadmin.put(f"{lab_url}/clients", json={"client_ids": []})
+        assert changed.status_code == 204
+        assert await env.clients() == {}
+        error(
+            await env.admin.get(f"{ADMIN_PATH}/tasks/{lab_task['task_id']}"), 404, "task_not_found"
+        )
+        assert (await env.superadmin.delete(lab_url)).status_code == 204
+        error(await env.admin.get(f"{ADMIN_PATH}/clients"), 401, "unauthorized")
+
+
+async def test_admin_grants_reject_a_replaced_registration(launch, monkeypatch):
+    async with launch() as env:
+        clients_url = f"{SUPERADMIN_PATH}/clients"
+        tokens_url = f"{SUPERADMIN_PATH}/admin-tokens"
+        update_url = f"{tokens_url}/{ADMIN_ID}/clients"
+        previous = (await env.clients())[ROUTER]["etag"]
+        update = {"client_ids": [ROUTER], "client_etags": {ROUTER: previous}}
+
+        # Replace the gateway after ETag validation but before the repository transaction.
+        original = env.runtime.repo.set_admin_grants
+
+        async def replace_then_update(*args, **kwargs):
+            deleted = await env.superadmin.delete(
+                f"{clients_url}/{ROUTER}", headers={"If-Match": previous}
+            )
+            assert deleted.status_code == 204
+            recreated = await env.superadmin.post(clients_url, json={"client_id": ROUTER})
+            assert recreated.status_code == 201
+            await original(*args, **kwargs)
+
+        with monkeypatch.context() as context:
+            context.setattr(env.runtime.repo, "set_admin_grants", replace_then_update)
+            error(await env.superadmin.put(update_url, json=update), 412, "client_changed")
+
+        assert set(await env.clients()) == {OTHER}
+        error(
+            await env.superadmin.post(tokens_url, json={"name": "Old selection", **update}),
+            412,
+            "client_changed",
+        )
+        error(
+            await env.superadmin.put(update_url, json={**update, "client_etags": {}}),
+            400,
+            "invalid_request",
+        )
+        assert len((await env.superadmin.get(tokens_url)).json()["admin_tokens"]) == 1
+
+        superadmin_list = (await env.superadmin.get(clients_url)).json()["clients"]
+        current = next(row["etag"] for row in superadmin_list if row["client_id"] == ROUTER)
+        assert current != previous
+        updated = await env.superadmin.put(
+            update_url, json={**update, "client_etags": {ROUTER: current}}
+        )
+        assert updated.status_code == 204
+        assert set(await env.clients()) == {ROUTER}

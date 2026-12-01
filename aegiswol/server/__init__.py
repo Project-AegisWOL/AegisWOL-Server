@@ -11,16 +11,17 @@ from starlette.responses import Response
 from ..audit import audit, logger
 from ..config import (
     Clock,
-    admin_token,
     config_path,
     instance_lock,
     load_config,
     prepare_data_dir,
     reserved_psks,
     server_secret,
+    superadmin_token,
 )
 from ..storage import Repository
 from .admin_api import router as admin_router
+from .admin_api import superadmin_router
 from .boundary import APIError, Boundary, http_error_response, response
 from .client_api import router as client_router
 from .runtime import Runtime
@@ -42,13 +43,13 @@ def create_app(path: Path | None = None) -> FastAPI:
         clock = Clock()
         directory = await asyncio.to_thread(prepare_data_dir, cfg.server.data_dir)
         with instance_lock(directory):
-            token = await asyncio.to_thread(admin_token, cfg.admin)
+            token = await asyncio.to_thread(superadmin_token, cfg.superadmin)
             secret = await asyncio.to_thread(server_secret, Path(cfg.server.server_secret_file))
             repo = await Repository.open(
                 directory / "aegiswol.sqlite3", cfg.server, clock, reserved_psks(token, secret)
             )
             try:
-                clients = await repo.all("SELECT id,psk FROM clients")
+                clients = await repo.all("SELECT id,psk,registration_id FROM clients")
                 runtime = app.state.runtime = Runtime(
                     cfg.server, token, secret, clock, repo, clients
                 )
@@ -94,4 +95,5 @@ def create_app(path: Path | None = None) -> FastAPI:
 
     app.include_router(client_router)
     app.include_router(admin_router)
+    app.include_router(superadmin_router)
     return app

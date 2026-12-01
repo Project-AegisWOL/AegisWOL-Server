@@ -1,6 +1,6 @@
 # Getting Started
 
-Commands run from the repository root unless stated otherwise. For an existing deployment, back up the data directory and credentials before proceeding.
+Commands run from the repository root unless stated otherwise.
 
 ## 1. Local development
 
@@ -11,7 +11,7 @@ make dev
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 ```
 
-`make dev` installs locked dependencies, creates `config.yaml` and `data/admin-token` with mode `0600` when absent, and starts `aegiswol serve` on `127.0.0.1:8080`. An existing `config.yaml` is preserved. The generated config does not trust proxy headers. Device endpoints, `/healthz` and `/readyz` are available; admin endpoints reject plaintext HTTP. For local debugging only, `server.allow_insecure_plain_http_debug: true` removes that requirement. Never enable it in production. Stop with `Ctrl+C`.
+`make dev` installs locked dependencies, creates `config.yaml` and `data/superadmin-token` with mode `0600` when absent, and starts `aegiswol serve` on `127.0.0.1:8080`. An existing `config.yaml` is preserved. The generated config does not trust proxy headers. Device endpoints, `/healthz` and `/readyz` are available; admin endpoints reject plaintext HTTP. For local debugging only, `server.allow_insecure_plain_http_debug: true` removes that requirement. Never enable it in production. Stop with `Ctrl+C`.
 
 ## 2. Production installation
 
@@ -32,7 +32,7 @@ python3 -m venv .venv
 umask 077
 install -d -m 0700 data
 install -m 0600 config.example.yaml config.yaml
-.venv/bin/aegiswol gen-admin-token > data/admin-token
+.venv/bin/aegiswol gen-superadmin-token > data/superadmin-token
 .venv/bin/aegiswol check-config
 .venv/bin/aegiswol serve
 ```
@@ -49,21 +49,32 @@ To serve under a subdirectory such as `https://services.remiki.ren/aegiswol-serv
 
 Install the client on a device inside the target LAN. See AegisWOL-Client-Rust. The client must be able to reach the server over HTTPS and have permission to send UDP broadcasts on the LAN interface.
 
-Register node with [Admin API](protocol.md#client-registration), Then copy the returned client ID and PSK to `client.conf`.
+In WebUI, add the Server URL and Superadmin Token. Register a gateway in **Router Nodes**, then copy the returned client ID and PSK to the client configuration. In **Admin Tokens**, issue a token for the gateway and save it to the connection.
 
-## 5. First wake
+## 5. First wake via the API
 
-Now it's time to test -- wake a device. 
-
-Run on a trusted host holding the Admin Token file, with Bash and `jq`. Do not enable `set -x`. The helper passes the authorization header over stdin so the token never appears in the URL or process arguments. Substitute the HTTPS hostname, target MAC and LAN broadcast address. For the recommended Compose deployment, set `AEGISWOL_ADMIN_TOKEN_FILE=docker-config/admin-token`; bare-metal installs use the default `data/admin-token`.
+This Bash example requires `jq`. Start with the deployment’s Superadmin Token file. Use `docker-config/superadmin-token` for Compose or `data/superadmin-token` for the bare-metal example. Copy the PSK from registration output to the gateway’s configuration.
 
 ```sh
-TOKEN_FILE=${AEGISWOL_ADMIN_TOKEN_FILE:-data/admin-token}
-admin_call() {
-    { printf 'Authorization: Bearer '; tr -d '\r\n' < "$TOKEN_FILE"; printf '\n'; } |
+BASE=https://wol.example.com
+ROOT_FILE=data/superadmin-token
+call() {
+    local credential=$1
+    shift
+    printf 'Authorization: Bearer %s\n' "$credential" |
         curl --silent --show-error --fail-with-body --header @- "$@"
 }
-BASE=https://wol.example.com
+ROOT_TOKEN=$(tr -d '\r\n' < "$ROOT_FILE")
+call "$ROOT_TOKEN" "$BASE/api/v1/superadmin/clients" \
+    -H 'Content-Type: application/json' \
+    --data-binary '{"client_id":"home-router-01"}' | jq .
+ADMIN_TOKEN=$(call "$ROOT_TOKEN" "$BASE/api/v1/superadmin/admin-tokens" \
+    -H 'Content-Type: application/json' \
+    --data-binary '{"name":"Home","client_ids":["home-router-01"]}' | jq -er .token)
+unset ROOT_TOKEN
+admin_call() {
+    call "$ADMIN_TOKEN" "$@"
+}
 KEY=$(python3 -c 'import uuid; print(uuid.uuid4())')
 REQUEST='{"client_id":"home-router-01","mac":"02:00:00:00:00:01","broadcast_ipv4":"192.168.1.255","port":9,"ttl_seconds":60}'
 result=$(admin_call "$BASE/api/v1/admin/wake" \
@@ -80,4 +91,4 @@ admin_call "$BASE/api/v1/admin/tasks/$TASK_ID" | jq .
 admin_call "$BASE/api/v1/admin/clients" | jq .
 ```
 
-If the creation response is lost, retry the same intent with the same `KEY`. An identical key with normalized identical parameters resolves to the same task; changing the target, port or TTL requires a new key, otherwise `409 idempotency_conflict` is returned. Idempotency records are retained for `idempotency_retention_hours`; reusing a key after that window creates a new task. Do not retry with an old key after a prolonged outage or credential rotation, as it would send a second packet.
+If the creation response is lost, retry the same intent with the same `KEY`. An identical key with normalized identical parameters resolves to the same task; changing the target, port or TTL requires a new key, otherwise `409 idempotency_conflict` is returned. Idempotency records are retained for `idempotency_retention_hours`; reusing a key after that window creates a new task. A rotated Admin Token can retry with the same key while the record is retained.

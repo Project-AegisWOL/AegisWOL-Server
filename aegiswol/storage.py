@@ -9,6 +9,7 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, TypeVar
@@ -39,7 +40,7 @@ Row = sqlite3.Row
 Params = Sequence[Any]
 Result = TypeVar("Result")
 ACTIVE = "status IN ('PENDING','DISPATCHED')"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA_ERROR = "unsupported SQLite schema; use a fresh server data directory"
 # (task_id, 审计事件, 失败码)；只有 task_failure 带失败码。
 Change = tuple[str, str, str | None]
@@ -57,8 +58,37 @@ class ClientHasActiveTasks(Exception):
     pass
 
 
-def cursor_scope(client_id: str | None, status: str | None) -> str:
-    return f"{client_id or ''}|{status or ''}"
+class InvalidAdminToken(Exception):
+    pass
+
+
+class AdminTokenNotFound(Exception):
+    pass
+
+
+class ClientNotFound(Exception):
+    pass
+
+
+class ClientChanged(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class AdminCredential:
+    id: str
+    digest: bytes
+
+
+def gateway_scope(column: str) -> str:
+    return f"""EXISTS (
+        SELECT 1 FROM admin_token_clients AS grants
+        WHERE grants.admin_token_id=? AND grants.registration_id={column}
+    )"""
+
+
+def cursor_scope(client_id: str | None, status: str | None, admin_id: str) -> str:
+    return hashlib.sha256(f"{admin_id}|{client_id or ''}|{status or ''}".encode()).hexdigest()
 
 
 def encode_cursor(created_at: float, identifier: str, scope: str) -> str:
@@ -263,9 +293,110 @@ class Repository:
 
         await self.transaction(apply)
 
+    async def authenticate_admin(self, digest: bytes) -> AdminCredential:
+        async with self.exclusive():
+            row = await self.one("SELECT id FROM admin_tokens WHERE digest=?", (digest,))
+        if row is None:
+            raise InvalidAdminToken
+        return AdminCredential(row["id"], digest)
+
+    async def require_admin(self, admin: AdminCredential) -> None:
+        if not await self.one(
+            "SELECT 1 FROM admin_tokens WHERE id=? AND digest=?", (admin.id, admin.digest)
+        ):
+            raise InvalidAdminToken
+
+    async def list_admin_tokens(self) -> list[dict[str, Any]]:
+        async def operation() -> list[dict[str, Any]]:
+            rows = await self.all(
+                """SELECT tokens.id, tokens.name, clients.id AS client_id
+                FROM admin_tokens AS tokens
+                LEFT JOIN admin_token_clients AS grants ON grants.admin_token_id=tokens.id
+                LEFT JOIN clients ON clients.registration_id=grants.registration_id
+                ORDER BY tokens.name, tokens.id, clients.id"""
+            )
+            tokens: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                token = tokens.setdefault(
+                    row["id"], {"id": row["id"], "name": row["name"], "client_ids": []}
+                )
+                if row["client_id"] is not None:
+                    token["client_ids"].append(row["client_id"])
+            return list(tokens.values())
+
+        return await self.transaction(operation)
+
+    async def _replace_admin_grants(
+        self, identifier: str, client_ids: list[str], expected_registrations: dict[str, str] | None
+    ) -> None:
+        registrations = {
+            row["id"]: row["registration_id"]
+            for row in await self.all("SELECT id,registration_id FROM clients")
+        }
+        if expected_registrations is not None and any(
+            registrations.get(cid) != expected_registrations[cid] for cid in client_ids
+        ):
+            raise ClientChanged
+        if any(cid not in registrations for cid in client_ids):
+            raise ClientNotFound
+        await self.write("DELETE FROM admin_token_clients WHERE admin_token_id=?", (identifier,))
+        if client_ids:
+            await (
+                await self.connection.executemany(
+                    "INSERT INTO admin_token_clients (admin_token_id,registration_id) VALUES (?,?)",
+                    ((identifier, registrations[cid]) for cid in client_ids),
+                )
+            ).close()
+
+    async def create_admin_token(
+        self,
+        name: str,
+        client_ids: list[str],
+        digest: bytes,
+        expected_registrations: dict[str, str] | None,
+    ) -> str:
+        async def operation() -> str:
+            identifier = str(uuid4())
+            await self.write(
+                "INSERT INTO admin_tokens (id,name,digest) VALUES (?,?,?)",
+                (identifier, name, digest),
+            )
+            await self._replace_admin_grants(identifier, client_ids, expected_registrations)
+            return identifier
+
+        return await self.transaction(operation)
+
+    async def set_admin_grants(
+        self, identifier: str, client_ids: list[str], expected_registrations: dict[str, str] | None
+    ) -> None:
+        async def operation() -> None:
+            if not await self.one("SELECT 1 FROM admin_tokens WHERE id=?", (identifier,)):
+                raise AdminTokenNotFound
+            await self._replace_admin_grants(identifier, client_ids, expected_registrations)
+
+        await self.transaction(operation)
+
+    async def rotate_admin_token(self, identifier: str, digest: bytes) -> None:
+        async def operation() -> None:
+            if not await self.write(
+                "UPDATE admin_tokens SET digest=? WHERE id=?", (digest, identifier)
+            ):
+                raise AdminTokenNotFound
+
+        await self.transaction(operation)
+
+    async def revoke_admin_token(self, identifier: str) -> None:
+        async def operation() -> None:
+            if not await self.write("DELETE FROM admin_tokens WHERE id=?", (identifier,)):
+                raise AdminTokenNotFound
+
+        await self.transaction(operation)
+
     async def register_client(
-        self, client: ClientCreate, on_commit: Callable[[bytes], None] | None = None
+        self, client: ClientCreate, on_commit: Callable[[bytes, str], None] | None = None
     ) -> bytes:
+        registration_id = str(uuid4())
+
         async def operation() -> bytes:
             cid = client.client_id
             if await self.one("SELECT 1 FROM clients WHERE id=?", (cid,)):
@@ -282,15 +413,17 @@ class Repository:
             while True:
                 key = secrets.token_bytes(32)
                 if key not in self.reserved_psks and await self.write(
-                    """INSERT INTO clients (id,description,psk) VALUES (?,?,?)
+                    """INSERT INTO clients (id,registration_id,description,psk) VALUES (?,?,?,?)
                     ON CONFLICT(psk) DO NOTHING""",
-                    (cid, client.description, key),
+                    (cid, registration_id, client.description, key),
                 ):
                     break
             await self.write("DELETE FROM client_presence WHERE client_id=?", (cid,))
             return key
 
-        return await self.transaction(operation, on_commit)
+        return await self.transaction(
+            operation, (lambda key: on_commit(key, registration_id)) if on_commit else None
+        )
 
     async def delete_client(self, cid: str, on_commit: Callable[[None], None]) -> None:
         async def operation() -> None:
@@ -360,24 +493,32 @@ class Repository:
     async def create(
         self,
         wake: Wake,
-        owner: str,
+        admin: AdminCredential,
         key: str,
         notify: Callable[[Row, bool], None] | None = None,
         *,
         check_client: Callable[[], None],
     ) -> tuple[Row, bool]:
         async def operation() -> tuple[Row, bool, list[Row]]:
+            await self.require_admin(admin)
             check_client()
+            client = await self.one(
+                f"SELECT registration_id FROM clients WHERE id=? AND {gateway_scope('clients.registration_id')}",
+                (wake.client_id, admin.id),
+            )
+            if client is None:
+                raise ClientNotFound
+            registration_id = client["registration_id"]
             now = self.clock.now()
             expired = await self.expire(now)
             digest = wake.digest()
             match = await self.one(
                 """SELECT tasks.*, request_hash FROM admin_idempotency JOIN tasks USING(task_id)
-                WHERE admin_identity_hash=? AND idempotency_key=?""",
-                (owner, key),
+                WHERE admin_token_id=? AND idempotency_key=?""",
+                (admin.id, key),
             )
             if match is not None:
-                if match["request_hash"] != digest:
+                if match["request_hash"] != digest or match["registration_id"] != registration_id:
                     raise ConflictError
                 return match, True, expired
             count = await self.one(
@@ -392,11 +533,12 @@ class Repository:
             identifier = str(uuid4())
             expires = now + wake.ttl_seconds
             row = await self.one(
-                """INSERT INTO tasks (task_id,client_id,mac,broadcast_ipv4,port,status,created_at,expires_at)
-                VALUES (?,?,?,?,?,'PENDING',?,?) RETURNING *""",
+                """INSERT INTO tasks (task_id,client_id,registration_id,mac,broadcast_ipv4,port,status,created_at,expires_at)
+                VALUES (?,?,?,?,?,?,'PENDING',?,?) RETURNING *""",
                 (
                     identifier,
                     wake.client_id,
+                    registration_id,
                     wake.mac,
                     wake.broadcast_ipv4,
                     wake.port,
@@ -407,10 +549,10 @@ class Repository:
             assert row is not None
             await self.write(
                 """INSERT INTO admin_idempotency
-                (admin_identity_hash,idempotency_key,request_hash,task_id,created_at,cleanup_at)
+                (admin_token_id,idempotency_key,request_hash,task_id,created_at,cleanup_at)
                 VALUES (?,?,?,?,?,?)""",
                 (
-                    owner,
+                    admin.id,
                     key,
                     digest,
                     identifier,
@@ -434,28 +576,41 @@ class Repository:
             row = await self.one("PRAGMA user_version")
             return row is not None and row[0] == SCHEMA_VERSION
 
-    async def get_presence(self, cid: str) -> Row | None:
+    async def get_presence(self, cid: str, registration_id: str | None = None) -> Row | None:
         async with self.exclusive():
+            if registration_id is not None:
+                return await self.one(
+                    """SELECT presence.* FROM client_presence AS presence
+                    JOIN clients ON clients.id=presence.client_id
+                    WHERE clients.id=? AND clients.registration_id=?""",
+                    (cid, registration_id),
+                )
             return await self.one("SELECT * FROM client_presence WHERE client_id=?", (cid,))
 
-    async def _fetch_task(self, identifier: str, now: float) -> tuple[Row | None, list[Row]]:
+    async def _fetch_task(
+        self, identifier: str, now: float, admin: AdminCredential
+    ) -> tuple[Row | None, list[Row]]:
         expired = await self.all(
             f"""UPDATE tasks SET status='EXPIRED' WHERE {ACTIVE}
-            AND task_id=? AND expires_at<=? RETURNING task_id,client_id""",
-            (identifier, now),
+            AND task_id=? AND expires_at<=? AND {gateway_scope("tasks.registration_id")}
+            RETURNING task_id,client_id""",
+            (identifier, now, admin.id),
         )
         row = await self.one(
-            """SELECT * FROM tasks WHERE task_id=?
+            f"""SELECT * FROM tasks WHERE task_id=? AND {gateway_scope("tasks.registration_id")}
             AND CASE status WHEN 'ACKED' THEN acked_at WHEN 'EXPIRED' THEN expires_at
             ELSE expires_at END>?""",
-            (identifier, now - self.config.terminal_retention_hours * 3600),
+            (identifier, admin.id, now - self.config.terminal_retention_hours * 3600),
         )
         return row, expired
 
-    async def get_with_presence(self, identifier: str) -> tuple[Row | None, Row | None, float]:
+    async def get_with_presence(
+        self, identifier: str, admin: AdminCredential
+    ) -> tuple[Row | None, Row | None, float]:
         async def operation() -> tuple[Row | None, Row | None, float, list[Row]]:
+            await self.require_admin(admin)
             now = self.clock.now()
-            row, expired = await self._fetch_task(identifier, now)
+            row, expired = await self._fetch_task(identifier, now, admin)
             presence = (
                 await self.one(
                     "SELECT * FROM client_presence WHERE client_id=?", (row["client_id"],)
@@ -472,26 +627,30 @@ class Repository:
 
     async def list_tasks(
         self,
+        admin: AdminCredential,
         *,
         client_id: str | None = None,
         status: str | None = None,
         limit: int = 20,
         cursor: str | None = None,
     ) -> tuple[list[Row], str | None, dict[str, Row], float]:
+        scope = cursor_scope(client_id, status, admin.id)
         cursor_pair = decode_cursor(cursor) if cursor is not None else None
-        if cursor_pair is not None and cursor_pair[2] != cursor_scope(client_id, status):
+        if cursor_pair is not None and cursor_pair[2] != scope:
             # 换筛选条件复用游标会静默返回错位列表，直接拒绝（400）。
             raise ProtocolError("pagination cursor does not match filters")
 
         async def operation() -> tuple[list[Row], str | None, dict[str, Row], float, list[Row]]:
+            await self.require_admin(admin)
             now = self.clock.now()
             expired = await self.expire(now)
             cutoff = now - self.config.terminal_retention_hours * 3600
             clauses = [
                 "CASE status WHEN 'ACKED' THEN acked_at WHEN 'EXPIRED' THEN expires_at "
-                "ELSE expires_at END > ?"
+                "ELSE expires_at END > ?",
+                gateway_scope("tasks.registration_id"),
             ]
-            params: list[Any] = [cutoff]
+            params: list[Any] = [cutoff, admin.id]
             if client_id is not None:
                 clauses.append("client_id = ?")
                 params.append(client_id)
@@ -515,7 +674,7 @@ class Repository:
                 encode_cursor(
                     float(items[-1]["created_at"]),
                     str(items[-1]["task_id"]),
-                    cursor_scope(client_id, status),
+                    scope,
                 )
                 if has_more and items
                 else None
@@ -529,8 +688,11 @@ class Repository:
         )
         return items, next_cursor, presence, now
 
-    async def clients(self) -> tuple[list[Row], float]:
+    async def clients(self, admin: AdminCredential | None) -> tuple[list[Row], float]:
         async def operation() -> tuple[list[Row], float, list[Row]]:
+            if admin is not None:
+                await self.require_admin(admin)
+            where = f"WHERE {gateway_scope('clients.registration_id')}" if admin else ""
             now = self.clock.now()
             expired = await self.expire(now)
             rows = await self.all(
@@ -538,7 +700,9 @@ class Repository:
                     (SELECT count(*) FROM tasks WHERE client_id=clients.id AND {ACTIVE})
                     AS pending_task_count
                 FROM clients LEFT JOIN client_presence ON clients.id=client_presence.client_id
-                ORDER BY clients.id"""
+                {where}
+                ORDER BY clients.id""",
+                (admin.id,) if admin else (),
             )
             return rows, now, expired
 
@@ -563,8 +727,9 @@ class Repository:
             for identifier in ack_ids:
                 row = await self.one(
                     """SELECT status,acked_at,expires_at,late_ack_at FROM tasks
-                    WHERE client_id=? AND task_id=?""",
-                    (cid, identifier),
+                    WHERE client_id=? AND task_id=?
+                    AND registration_id=(SELECT registration_id FROM clients WHERE id=?)""",
+                    (cid, identifier, cid),
                 )
                 if row is None:
                     continue
