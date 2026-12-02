@@ -11,6 +11,7 @@ from types import FrameType
 import uvicorn
 from fastapi import FastAPI
 
+from .build_info import version_line
 from .config import (
     Clock,
     Config,
@@ -88,7 +89,9 @@ async def add_client(config: Config, client: ClientCreate) -> bytes:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="aegiswol")
+    parser.add_argument("--version", action="version", version=version_line())
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="Show the installed version and build identity")
     serve = commands.add_parser("serve")
     serve.add_argument(
         "--port",
@@ -102,6 +105,9 @@ def main() -> int:
     add.add_argument("--name", required=True)
     add.add_argument("--description", default="")
     args = parser.parse_args()
+    if args.command == "version":
+        print(version_line())
+        return 0
     if args.command == "keygen":
         print(b64(secrets.token_bytes(32)))
         return 0
@@ -136,6 +142,7 @@ def main() -> int:
         logging.basicConfig(
             level=config.server.log_level, format="%(asctime)s %(levelname)s %(message)s"
         )
+        logging.info("%s", version_line())
         app = create_app(path)
         runner = GracefulServer(
             uvicorn.Config(
